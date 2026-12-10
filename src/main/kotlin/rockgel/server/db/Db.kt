@@ -52,7 +52,7 @@ class Db(val dataSource: DataSource) : AutoCloseable {
     }
 
     companion object {
-        private val MIGRATIONS = listOf(1 to "V1__init.sql")
+        private val MIGRATIONS = listOf(1 to "V1__init.sql", 2 to "V2__writer_role.sql")
 
         fun connect(url: String, user: String, password: String, poolSize: Int = 10): Db {
             val cfg = HikariConfig().apply {

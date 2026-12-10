@@ -32,10 +32,10 @@ import rockgel.server.today
 import java.sql.Connection
 import java.time.Clock
 
-enum class Role(val db: String) { OWNER("owner"), READER("reader"), SENDER("sender") }
+enum class Role(val db: String) { OWNER("owner"), WRITER("writer"), READER("reader"), SENDER("sender") }
 
-private val CAN_SEND = setOf(Role.OWNER, Role.SENDER)
-private val CAN_READ = setOf(Role.OWNER, Role.READER)
+private val CAN_SEND = setOf(Role.OWNER, Role.WRITER, Role.SENDER)
+private val CAN_READ = setOf(Role.OWNER, Role.WRITER, Role.READER)
 private val OWNER_ONLY = setOf(Role.OWNER)
 
 @Serializable data class GrantRequest(val role: String)
@@ -95,7 +95,7 @@ fun Route.mailboxRoutes(deps: Deps) {
             val id = mailboxId(call)
             val other = Keys.decode(call.parameters["keyHash"], 32) ?: badRequest("keyHash must be 32 bytes, base64url")
             val role = call.receive<GrantRequest>().role.let { r -> Role.entries.firstOrNull { it.db == r } }
-                ?: badRequest("role must be owner, reader or sender")
+                ?: badRequest("role must be owner, writer, reader or sender")
             db.tx { c ->
                 c.authorize(id, key, OWNER_ONLY, clock)
                 if (c.keyKind(other) == KeyKind.BACKUP) conflict("that key is a backup key")

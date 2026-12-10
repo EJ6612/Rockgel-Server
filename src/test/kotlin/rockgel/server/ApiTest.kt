@@ -62,11 +62,12 @@ class Table47Test {
         assertEquals(413, response.status.value)
     }
 
-    @Test fun `31 requests within one minute with one key gives 429 from the 31st`() =
+    @Test fun `61 requests within one minute with one key gives 429 from the 61st`() =
         rockgelTest(requestsPerMinute = Limits.REQUESTS_PER_MINUTE) { client, clock ->
+            assertEquals(60, Limits.REQUESTS_PER_MINUTE)
             val key = newKey()
             client.upload(key, byteArrayOf(1)) // request 1
-            repeat(29) { assertEquals(HttpStatusCode.OK, client.get("/v1/backups") { bearer(key) }.status) }
+            repeat(59) { assertEquals(HttpStatusCode.OK, client.get("/v1/backups") { bearer(key) }.status) }
             assertEquals(HttpStatusCode.TooManyRequests, client.get("/v1/backups") { bearer(key) }.status)
             // Another key is not affected, and the next minute starts afresh.
             assertEquals(HttpStatusCode.Created, client.upload(newKey(), byteArrayOf(1)).status)
@@ -114,24 +115,38 @@ class Table47Test {
     }
 
     @Test fun `fetch a mailbox with the old key after a member is removed gives 401`() = rockgelTest { client, _ ->
-        val oldGroup = newKey(); val oldMailbox = newId()
-        val vendor = newKey(); val vendorMailbox = newId()
-        client.put("/v1/mailboxes/$oldMailbox") { bearer(oldGroup) }
-        client.put("/v1/mailboxes/$vendorMailbox") { bearer(oldGroup) }
-        client.grant(oldGroup, vendorMailbox, vendor, "reader")
+        // One key per phone (docs/sync-protocol.md): a partner owns the mailboxes, the coordinator writes,
+        // a viewer reads, and the vendor reads their own vendor mailbox.
+        val partner = newKey(); val coordinator = newKey(); val viewer = newKey(); val vendor = newKey()
+        val groupMailbox = newId(); val vendorMailbox = newId()
+        client.put("/v1/mailboxes/$groupMailbox") { bearer(partner) }
+        client.grant(partner, groupMailbox, coordinator, "writer")
+        client.grant(partner, groupMailbox, viewer, "reader")
+        client.put("/v1/mailboxes/$vendorMailbox") { bearer(partner) }
+        client.grant(partner, vendorMailbox, coordinator, "owner")
+        client.grant(partner, vendorMailbox, vendor, "reader")
+        assertEquals(HttpStatusCode.OK, client.get("/v1/mailboxes/$groupMailbox/messages") { bearer(viewer) }.status)
 
-        // A partner removes a member: new secret, new mailbox; vendor mailboxes move to the new key;
-        // the old mailbox is deleted (R11.6f, docs/sync-protocol.md "Removing a member").
-        val newGroup = newKey(); val newMailbox = newId()
-        client.put("/v1/mailboxes/$newMailbox") { bearer(newGroup) }
-        assertEquals(HttpStatusCode.NoContent, client.grant(oldGroup, vendorMailbox, newGroup, "owner").status)
-        assertEquals(HttpStatusCode.NoContent, client.delete("/v1/mailboxes/$vendorMailbox/grants/${hashOf(oldGroup)}") { bearer(newGroup) }.status)
-        assertEquals(HttpStatusCode.NoContent, client.delete("/v1/mailboxes/$oldMailbox") { bearer(oldGroup) }.status)
+        // The partner removes the viewer: new group secret and mailbox for the phones that stay,
+        // then the old mailbox is deleted (R11.6f, docs/sync-protocol.md "Removing a member").
+        val newMailbox = newId()
+        client.put("/v1/mailboxes/$newMailbox") { bearer(partner) }
+        assertEquals(HttpStatusCode.NoContent, client.grant(partner, newMailbox, coordinator, "writer").status)
+        assertEquals(HttpStatusCode.NoContent, client.delete("/v1/mailboxes/$groupMailbox") { bearer(partner) }.status)
 
-        assertEquals(HttpStatusCode.Unauthorized, client.get("/v1/mailboxes/$oldMailbox/messages") { bearer(oldGroup) }.status)
-        assertEquals(HttpStatusCode.Unauthorized, client.get("/v1/mailboxes/$newMailbox/messages") { bearer(oldGroup) }.status)
-        assertEquals(HttpStatusCode.OK, client.get("/v1/mailboxes/$newMailbox/messages") { bearer(newGroup) }.status)
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/v1/mailboxes/$groupMailbox/messages") { bearer(viewer) }.status)
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/v1/mailboxes/$newMailbox/messages") { bearer(viewer) }.status)
+        // Everyone else keeps their own key.
+        assertEquals(HttpStatusCode.OK, client.get("/v1/mailboxes/$newMailbox/messages") { bearer(coordinator) }.status)
         assertEquals(HttpStatusCode.OK, client.get("/v1/mailboxes/$vendorMailbox/messages") { bearer(vendor) }.status)
+    }
+
+    @Test fun `removing a vendor ends their key`() = rockgelTest { client, _ ->
+        val partner = newKey(); val vendor = newKey(); val vendorMailbox = newId()
+        client.put("/v1/mailboxes/$vendorMailbox") { bearer(partner) }
+        client.grant(partner, vendorMailbox, vendor, "reader")
+        client.delete("/v1/mailboxes/$vendorMailbox") { bearer(partner) }
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/v1/mailboxes/$vendorMailbox/messages") { bearer(vendor) }.status)
     }
 
     @Test fun `request an invite that was already used or is over 72 hours old gives 410`() = rockgelTest { client, clock ->
@@ -154,7 +169,7 @@ class Table47Test {
     }
 
     @Test fun `fetch the group mailbox with a vendor's key gives 403`() = rockgelTest { client, _ ->
-        val group = newKey(); val groupMailbox = newId()
+        val group = newKey(); val groupMailbox = newId()   // `group` is a partner's phone key
         val vendor = newKey(); val vendorMailbox = newId()
         client.put("/v1/mailboxes/$groupMailbox") { bearer(group) }
         client.put("/v1/mailboxes/$vendorMailbox") { bearer(group) }
@@ -230,6 +245,18 @@ class FlowTest {
         // A later message gets the next number.
         val seq = json(client.send(group, mailbox, byteArrayOf(9)).bodyAsText())["seq"]!!.jsonPrimitive.long
         assertEquals(4, seq)
+    }
+
+    @Test fun `a writer can send and read but not manage the mailbox`() = rockgelTest { client, _ ->
+        val partner = newKey(); val coordinator = newKey(); val mailbox = newId()
+        client.put("/v1/mailboxes/$mailbox") { bearer(partner) }
+        client.grant(partner, mailbox, coordinator, "writer")
+        assertEquals(HttpStatusCode.Created, client.send(coordinator, mailbox, byteArrayOf(1)).status)
+        assertEquals(HttpStatusCode.OK, client.get("/v1/mailboxes/$mailbox/messages") { bearer(coordinator) }.status)
+        assertEquals(HttpStatusCode.OK, client.put("/v1/mailboxes/$mailbox/readers/${newReader()}") { bearer(coordinator) }.status)
+        assertEquals(HttpStatusCode.Forbidden, client.delete("/v1/mailboxes/$mailbox/grants/${hashOf(partner)}") { bearer(coordinator) }.status)
+        assertEquals(HttpStatusCode.Forbidden, client.grant(coordinator, mailbox, newKey(), "owner").status)
+        assertEquals(HttpStatusCode.Forbidden, client.delete("/v1/mailboxes/$mailbox") { bearer(coordinator) }.status)
     }
 
     @Test fun `backup and sync keys can't be mixed`() = rockgelTest { client, _ ->

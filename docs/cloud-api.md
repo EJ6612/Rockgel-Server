@@ -29,7 +29,7 @@ The server stores only `SHA-256(key)`. There are two kinds of key, and a key kee
 | Kind | Derived from | Used for |
 |---|---|---|
 | Backup key | The recovery code (below) | `/v1/backups` |
-| Sync key | A group, vendor or inbox secret ([sync-protocol.md](sync-protocol.md#keys)) | `/v1/mailboxes`, `/v1/invites` |
+| Sync key | A secret kept on one phone; each phone has its own ([sync-protocol.md](sync-protocol.md#keys)) | `/v1/mailboxes`, `/v1/invites` |
 
 A key becomes known to the server the first time it is used to upload a backup, to create a mailbox, or when
 a mailbox owner grants it access. A **sync key is forgotten as soon as it has no access to any mailbox**, so
@@ -55,7 +55,7 @@ it.
 
 | Limit | Value | Answer when exceeded |
 |---|---|---|
-| Requests per minute, per access key or invite token | 30 | `429 Too Many Requests` |
+| Requests per minute, per access key or invite token | 60 | `429 Too Many Requests` |
 | Backup size | 32 MiB (33,554,432 bytes) | `413 Content Too Large` |
 | Sync message size | 4 MiB | `413 Content Too Large` |
 | Join request or approval size | 64 KiB | `413 Content Too Large` |
@@ -92,7 +92,7 @@ answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` 
   "maxBackupBytes": 33554432,
   "maxMessageBytes": 4194304,
   "backupsKept": 5,
-  "requestsPerMinute": 30,
+  "requestsPerMinute": 60,
   "source": "https://github.com/ej6612/rockgel-server"
 }
 ```
@@ -143,6 +143,7 @@ secret the server never has. Each key's access to a mailbox is a **grant** with 
 | Role | Send | Fetch and acknowledge | Register readers | Manage grants, delete |
 |---|---|---|---|---|
 | `owner` | ✓ | ✓ | ✓ | ✓ |
+| `writer` | ✓ | ✓ | ✓ | |
 | `reader` | | ✓ | ✓ | |
 | `sender` | ✓ | | | |
 
@@ -166,31 +167,31 @@ Deletes the mailbox with its messages, grants and readers. Keys left with no gra
 
 ### `PUT /v1/mailboxes/{mailbox}/grants/{keyHash}`: grant access (owner)
 
-`keyHash` is `SHA-256(key)`: the owner never sends the other key itself. Body: `{"role": "owner" | "reader" |
-"sender"}`. Replaces any earlier role for that key. `204 No Content`; `409` if the hash belongs to a backup
+`keyHash` is `SHA-256(key)`: the owner never sends the other key itself. Body: `{"role": "owner" | "writer" |
+"reader" | "sender"}`. Replaces any earlier role for that key. `204 No Content`; `409` if the hash belongs to a backup
 key, or if the change would leave no owner.
 
 ### `DELETE /v1/mailboxes/{mailbox}/grants/{keyHash}`: remove access (owner)
 
 `204 No Content`; `409` if it would leave no owner.
 
-### `PUT /v1/mailboxes/{mailbox}/readers/{reader}`: register a receiving device (owner, reader)
+### `PUT /v1/mailboxes/{mailbox}/readers/{reader}`: register a receiving device (owner, writer, reader)
 
 `reader` is a random 16-byte id the device chooses for this mailbox, and means nothing elsewhere. The device
 receives messages sent from now on: `200 OK` with `{"ackedSeq": <n>}`, the last sequence number it is treated
 as having. Registering again changes nothing. Messages are kept until every registered reader acknowledges
 them, or for 30 days.
 
-### `DELETE /v1/mailboxes/{mailbox}/readers/{reader}` (owner, reader)
+### `DELETE /v1/mailboxes/{mailbox}/readers/{reader}` (owner, writer, reader)
 
 The device leaves. Messages only it was waiting for are deleted. `204 No Content`.
 
-### `POST /v1/mailboxes/{mailbox}/messages`: send (owner, sender)
+### `POST /v1/mailboxes/{mailbox}/messages`: send (owner, writer, sender)
 
 Body: one encrypted message, `application/octet-stream`, up to 4 MiB. `201 Created` with `{"seq": <n>}`.
 Sequence numbers start at 1 and increase by one per message in each mailbox.
 
-### `GET /v1/mailboxes/{mailbox}/messages?after=<seq>&limit=<n>`: fetch (owner, reader)
+### `GET /v1/mailboxes/{mailbox}/messages?after=<seq>&limit=<n>`: fetch (owner, writer, reader)
 
 Messages with a sequence number above `after` (default 0), oldest first, at most `limit` (default and
 maximum 100):
@@ -201,7 +202,7 @@ maximum 100):
 
 Nothing else is returned: no sender and no time.
 
-### `POST /v1/mailboxes/{mailbox}/ack`: acknowledge (owner, reader)
+### `POST /v1/mailboxes/{mailbox}/ack`: acknowledge (owner, writer, reader)
 
 Body: `{"reader": "<reader id>", "upTo": <seq>}`. Records that this device has every message up to `upTo`,
 then deletes messages every reader has. `204 No Content`; `404` if the reader isn't registered.
@@ -231,7 +232,7 @@ Body: the encrypted join request, up to 64 KiB. Works once. `202 Accepted`, or `
 
 ### `GET /v1/invites/{token}`: check for a request (inviter)
 
-Only the key that created the invite. `200 OK` with
+Only the key that created the invite, so only the inviting phone sees the request (R11.2d). `200 OK` with
 `{"state": "open" | "requested" | "approved", "expiresAt", "joinRequest": "<base64url>" | null}`. `403` for
 another key, `410` if gone.
 

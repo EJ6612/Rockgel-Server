@@ -38,9 +38,9 @@ head -c $((33*1024*1024)) /dev/zero > "$TMP/big"
 check "Upload a 33 MiB file" 413 "$(upload "$(rand 32)" "$TMP/big")"
 
 K="$(rand 32)"; codes=""
-for i in $(seq 1 31); do codes+="$(status GET /v1/backups "$K") "; done
+for i in $(seq 1 61); do codes+="$(status GET /v1/backups "$K") "; done
 last="${codes% }"; last="${last##* }"
-check "31 requests within one minute with one key (31st)" 429 "$last"
+check "61 requests within one minute with one key (61st)" 429 "$last"
 
 K="$(rand 32)"
 for i in 1 2 3 4 5 6; do upload "$K" "$TMP/small" > /dev/null; cp "$TMP/body" "$TMP/up$i"; done
@@ -59,33 +59,30 @@ s="$(status GET /v1/backups "$K")"
 grep -q '"backups":\[\]' "$TMP/body" && empty=ok || empty="(not empty)"
 check "A following list returns no backups" 200 "$s" "$empty"
 
-# A group, as the phones would set it up (docs/sync-protocol.md).
-ADMIN="$(rand 32)"; GROUP="$(rand 32)"; GMB="$(rand 32)"
-VENDOR="$(rand 32)"; VMB="$(rand 32)"
+# A group, as the phones would set it up (docs/sync-protocol.md): one key per phone.
+PARTNER="$(rand 32)"; VIEWER="$(rand 32)"; VENDOR="$(rand 32)"
+GMB="$(rand 32)"; VMB="$(rand 32)"
 J=(-H 'Content-Type: application/json')
-status PUT "/v1/mailboxes/$GMB" "$ADMIN" > /dev/null
-status PUT "/v1/mailboxes/$GMB/grants/$(sha "$GROUP")" "$ADMIN" "${J[@]}" -d '{"role":"reader"}' > /dev/null
-status PUT "/v1/mailboxes/$VMB" "$ADMIN" > /dev/null
-status PUT "/v1/mailboxes/$VMB/grants/$(sha "$VENDOR")" "$ADMIN" "${J[@]}" -d '{"role":"reader"}' > /dev/null
-status POST "/v1/mailboxes/$GMB/messages" "$ADMIN" -H 'Content-Type: application/octet-stream' --data-binary "@$TMP/small" > /dev/null
+status PUT "/v1/mailboxes/$GMB" "$PARTNER" > /dev/null
+status PUT "/v1/mailboxes/$GMB/grants/$(sha "$VIEWER")" "$PARTNER" "${J[@]}" -d '{"role":"reader"}' > /dev/null
+status PUT "/v1/mailboxes/$VMB" "$PARTNER" > /dev/null
+status PUT "/v1/mailboxes/$VMB/grants/$(sha "$VENDOR")" "$PARTNER" "${J[@]}" -d '{"role":"reader"}' > /dev/null
+status POST "/v1/mailboxes/$GMB/messages" "$PARTNER" -H 'Content-Type: application/octet-stream' --data-binary "@$TMP/small" > /dev/null
 
-s="$(status GET "/v1/mailboxes/$GMB/messages" "$GROUP")"
+s="$(status GET "/v1/mailboxes/$GMB/messages" "$VIEWER")"
 grep -q '"seq":1,"body":"' "$TMP/body" && msgs=ok || msgs="(unexpected body)"
 check "Fetch a mailbox with the right key" 200 "$s" "$msgs"
 
 check "Fetch the group mailbox with a vendor's key" 403 "$(status GET "/v1/mailboxes/$GMB/messages" "$VENDOR")"
 
-# Remove a member: new secrets and mailbox, vendor mailbox moved, old mailbox deleted.
-ADMIN2="$(rand 32)"; GROUP2="$(rand 32)"; GMB2="$(rand 32)"
-status PUT "/v1/mailboxes/$GMB2" "$ADMIN2" > /dev/null
-status PUT "/v1/mailboxes/$GMB2/grants/$(sha "$GROUP2")" "$ADMIN2" "${J[@]}" -d '{"role":"reader"}' > /dev/null
-status PUT "/v1/mailboxes/$VMB/grants/$(sha "$ADMIN2")" "$ADMIN" "${J[@]}" -d '{"role":"owner"}' > /dev/null
-status DELETE "/v1/mailboxes/$VMB/grants/$(sha "$ADMIN")" "$ADMIN2" > /dev/null
-status DELETE "/v1/mailboxes/$GMB" "$ADMIN" > /dev/null
-check "Fetch a mailbox with the old key after a member is removed" 401 "$(status GET "/v1/mailboxes/$GMB/messages" "$GROUP")"
+# Remove the viewer: a new mailbox for the phones that stay, then the old one is deleted.
+GMB2="$(rand 32)"
+status PUT "/v1/mailboxes/$GMB2" "$PARTNER" > /dev/null
+status DELETE "/v1/mailboxes/$GMB" "$PARTNER" > /dev/null
+check "Fetch a mailbox with the old key after a member is removed" 401 "$(status GET "/v1/mailboxes/$GMB/messages" "$VIEWER")"
 
 T1="$(rand 32)"; T2="$(rand 32)"
-status POST /v1/invites "$ADMIN2" "${J[@]}" -d "{\"token\":\"$T1\"}" > /dev/null
+status POST /v1/invites "$PARTNER" "${J[@]}" -d "{\"token\":\"$T1\"}" > /dev/null
 status POST "/v1/invites/$T1/request" "" --data-binary "@$TMP/small" > /dev/null
 check "Request an invite that was already used" 410 "$(status POST "/v1/invites/$T1/request" "" --data-binary "@$TMP/small")"
 check "Request an invite that doesn't exist or has expired" 410 "$(status POST "/v1/invites/$T2/request" "" --data-binary "@$TMP/small")"
