@@ -33,7 +33,7 @@ CREATE TABLE mailboxes (
 
 -- Which access keys may use which mailbox, and how.
 --   owner : send, fetch, acknowledge, manage readers and grants, delete the mailbox
---   reader: fetch and acknowledge (a vendor on their own vendor mailbox)
+--   reader: fetch and acknowledge (viewers on the group mailbox; a vendor on their vendor mailbox)
 --   sender: send only (anyone in the group, on a member's personal inbox)
 CREATE TABLE mailbox_grants (
     mailbox_id BYTEA NOT NULL REFERENCES mailboxes (id) ON DELETE CASCADE,

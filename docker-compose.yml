@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The whole Rockgel server: PostgreSQL, the API, and Caddy for HTTPS (R11.10b).
+#   cp .env.example .env    # then set ROCKGEL_DOMAIN and ROCKGEL_DB_PASSWORD
+#   docker compose up -d
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rockgel
+      POSTGRES_USER: rockgel
+      POSTGRES_PASSWORD: ${ROCKGEL_DB_PASSWORD:?set ROCKGEL_DB_PASSWORD in .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "rockgel", "-d", "rockgel"]
+      interval: 5s
+      retries: 20
+    logging: &logging
+      driver: local
+      options: { max-size: "10m", max-file: "3" }
+
+  server:
+    build: .
+    image: rockgel-server:local
+    restart: unless-stopped
+    environment:
+      ROCKGEL_DATABASE_URL: jdbc:postgresql://db:5432/rockgel
+      ROCKGEL_DATABASE_USER: rockgel
+      ROCKGEL_DATABASE_PASSWORD: ${ROCKGEL_DB_PASSWORD}
+      ROCKGEL_SOURCE_URL: ${ROCKGEL_SOURCE_URL:-https://github.com/ej6612/rockgel-server}
+    depends_on:
+      db: { condition: service_healthy }
+    # Not published: only Caddy can reach it, so every request arrives over HTTPS.
+    networks: [internal]
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [server]
+    ports:
+      - "80:80"     # only for Let's Encrypt; every other plain-HTTP request is dropped
+      - "443:443"
+    environment:
+      ROCKGEL_DOMAIN: ${ROCKGEL_DOMAIN:?set ROCKGEL_DOMAIN in .env}
+      ROCKGEL_TLS: ${ROCKGEL_TLS:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [internal, public]
+    logging: *logging
+
+networks:
+  internal:
+    internal: true   # the database and API have no internet access at all
+  public: {}
+
+volumes:
+  db-data: {}
+  caddy-data: {}
+  caddy-config: {}

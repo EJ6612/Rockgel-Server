@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# HTTPS in front of the Rockgel API (R11.8d).
+# Caddy writes no access log unless a `log` directive is added, so client IP addresses are never
+# recorded (R11.9e). Do not add one.
+{
+	admin off
+	# Plain HTTP is not redirected: it is refused (see the http:// block below).
+	auto_https disable_redirects
+}
+
+{$ROCKGEL_DOMAIN} {
+	# Empty for Let's Encrypt, or "tls internal" for a local test server (set in .env).
+	{$ROCKGEL_TLS}
+
+	# A little above 32 MiB so the API itself answers oversized backups with 413 and a JSON body.
+	request_body {
+		max_size 40MB
+	}
+
+	reverse_proxy {$ROCKGEL_UPSTREAM:server:8080} {
+		# The API never needs to know who is connecting.
+		header_up -X-Forwarded-For
+		header_up -X-Real-IP
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}
+
+# Any plain-HTTP request (other than Let's Encrypt's own checks, which Caddy answers first) has its
+# connection closed with nothing sent or returned (Table 4.7, last row).
+http:// {
+	abort
+}
