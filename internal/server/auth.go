@@ -37,7 +37,7 @@ func (s *Server) authenticate(r *http.Request) ([]byte, error) {
 }
 
 // today is the current day in UTC. The server records only the day a key or mailbox was last used, which
-// is all the 12-month rule needs (R11.9d) and says little about when phones are in use.
+// is all the 6-month rule needs (R11.9d) and says little about when phones are in use.
 func (s *Server) today() time.Time {
 	y, m, d := s.now().UTC().Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)

@@ -22,5 +22,5 @@ const (
 
 	InviteTTL  = 72 * time.Hour      // R11.2b, R11.9c
 	MessageTTL = 30 * 24 * time.Hour // R11.9b
-	IdleMonths = 12                  // R11.9d
+	IdleMonths = 6                   // R11.9d
 )

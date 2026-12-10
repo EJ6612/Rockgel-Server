@@ -67,11 +67,11 @@ it.
 
 | Data | Deleted |
 |---|---|
-| Backups | All but the 3 newest per key; all of them when the key is unused for 12 months |
-| Mailboxes, their grants and readers | When deleted by an owner, or unused for 12 months |
+| Backups | All but the 3 newest per key; all of them when the key is unused for 6 months |
+| Mailboxes, their grants and readers | When deleted by an owner, or unused for 6 months |
 | Messages | When every registered reader has acknowledged them, or after 30 days |
 | Invites | When used, declined or cancelled, or 72 hours after creation |
-| Access keys | When unused for 12 months; sync keys also when they open no mailbox |
+| Access keys | When unused for 6 months; sync keys also when they open no mailbox |
 
 "Used" means any request with that key or on that mailbox. The server records only the day of last use.
 A clean-up job runs every hour.

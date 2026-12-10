@@ -37,11 +37,11 @@ func Cleanup(ctx context.Context, pool *pgxpool.Pool, now time.Time) (CleanupRep
 		if rep.Messages, err = exec(ctx, tx, "DELETE FROM messages WHERE created_at < $1", now.Add(-MessageTTL)); err != nil {
 			return err
 		}
-		// R11.9d: mailboxes not used for 12 months.
+		// R11.9d: mailboxes not used for 6 months.
 		if rep.Mailboxes, err = exec(ctx, tx, "DELETE FROM mailboxes WHERE last_used_on < $1", idleCutoff); err != nil {
 			return err
 		}
-		// R11.9d: keys not used for 12 months, which takes their backups with them.
+		// R11.9d: keys not used for 6 months, which takes their backups with them.
 		if rep.Keys, err = exec(ctx, tx, "DELETE FROM access_keys WHERE last_used_on < $1", idleCutoff); err != nil {
 			return err
 		}
