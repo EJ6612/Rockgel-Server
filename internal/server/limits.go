@@ -15,7 +15,7 @@ const (
 	MaxMessageBytes     = 4 << 20  // R11.8d: one sync message
 	MaxInviteBlobBytes  = 64 << 10 // R11.8d: an encrypted join request or approval
 	maxJSONBytes        = 16 << 10 // small JSON request bodies
-	BackupsKept         = 5        // R11.9a
+	BackupsKept         = 3        // R11.9a
 	RequestsPerMinute   = 60       // R11.8d, per access key (one per phone) or invite token
 	MaxMessagesPerFetch = 100      // one page of a fetch (docs/cloud-api.md)
 	maxFetchBytes       = 1 << 20  // and about 1 MiB of messages a page, but always at least one

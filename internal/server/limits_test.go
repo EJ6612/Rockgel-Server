@@ -69,8 +69,8 @@ func TestSendIsCheckedBeforeTheBody(t *testing.T) {
 	}
 }
 
-// Uploads with one key at the same time still leave only the newest five (R11.9a), with no stray data.
-func TestParallelUploadsKeepFive(t *testing.T) {
+// Uploads with one key at the same time still leave only the newest three (R11.9a), with no stray data.
+func TestParallelUploadsKeepThree(t *testing.T) {
 	e := newEnv(t, 0)
 	key := newKey()
 	var wg sync.WaitGroup
@@ -89,8 +89,8 @@ func TestParallelUploadsKeepFive(t *testing.T) {
 			t.Fatalf("upload status %d", s)
 		}
 	}
-	if n, lo := e.count("backups"), e.count("pg_largeobject_metadata"); n != 5 || lo != 5 {
-		t.Fatalf("%d backups and %d large objects, want 5 and 5", n, lo)
+	if n, lo := e.count("backups"), e.count("pg_largeobject_metadata"); n != BackupsKept || lo != BackupsKept {
+		t.Fatalf("%d backups and %d large objects, want %d of each", n, lo, BackupsKept)
 	}
 }
 

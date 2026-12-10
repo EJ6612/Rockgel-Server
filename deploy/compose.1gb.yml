@@ -16,11 +16,12 @@ services:
 
   server:
     environment:
-      # 4 database connections and 2 backups at once.
-      GOMEMLIMIT: 48MiB
+      # 4 database connections and 2 backups at once. Measured at 54 MB when overloaded by 3,000
+      # phones syncing at once, so the limit leaves room above that.
+      GOMEMLIMIT: 72MiB
       ROCKGEL_DB_POOL_SIZE: "4"
       ROCKGEL_MAX_BACKUP_TRANSFERS: "2"
-    mem_limit: 64m
+    mem_limit: 96m
 
   caddy:
     mem_limit: 64m

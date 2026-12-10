@@ -57,7 +57,7 @@ whole. Measured with 8 phones each sending and then fetching 32 MiB backups at o
 | | PostgreSQL | API | Caddy | Database connections | Backups moving at once |
 |---|---|---|---|---|---|
 | 2 GB (default) | 1 GB | 128 MB | 128 MB | 10 | 4 |
-| 1 GB | 448 MB | 64 MB | 64 MB | 4 | 2 |
+| 1 GB | 448 MB | 96 MB | 64 MB | 4 | 2 |
 
 A 1 GB server works for testing and a modest number of weddings. Uncomment `COMPOSE_FILE` in `.env` to load
 `deploy/compose.1gb.yml`, and add swap so a busy moment slows down rather than stops:
@@ -70,7 +70,7 @@ sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapf
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ```
 
-On either size, disk space is what runs out first: each backup key keeps up to 5 backups of up to 32 MiB.
+On either size, disk space is what runs out first: each backup key keeps up to 3 backups of up to 32 MiB.
 
 ### Running the clean-up job by hand
 

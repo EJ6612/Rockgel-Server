@@ -17,7 +17,7 @@ addresses, phone numbers or passwords. It can't add anyone to your wedding.
 
 | What | Why | Kept |
 |---|---|---|
-| Encrypted cloud backups, with their date, size and format version | So you can restore them | Your 5 newest. All of them are deleted if not used for 12 months, or when you tap "Delete all" |
+| Encrypted cloud backups, with their date, size and format version | So you can restore them | Your 3 newest. All of them are deleted if not used for 12 months, or when you tap "Delete all" |
 | Encrypted sync messages | So your group's phones can exchange changes | Until every phone has fetched them, and never more than 30 days |
 | Encrypted invite requests | So someone you invite can join | Until used, declined or cancelled, and never more than 72 hours |
 | Mailbox addresses | So phones know where to send changes | Until replaced, or 12 months without use |

@@ -57,7 +57,7 @@ func backupID(r *http.Request) (string, error) {
 const chunkBytes = 256 << 10
 
 // uploadBackup stores an encrypted backup (R11.7b). The first upload with a new key registers it: there
-// are no accounts (R11.7f). Only the newest five per key are kept (R11.9a). The body streams into a
+// are no accounts (R11.7f). Only the newest three per key are kept (R11.9a). The body streams into a
 // PostgreSQL large object in chunks, inside one transaction, so an oversized, empty or interrupted upload
 // leaves nothing behind. Over 32 MiB gives 413 (R11.8d; Table 4.7, "Upload a 33 MiB file").
 func (s *Server) uploadBackup(w http.ResponseWriter, r *http.Request) error {
@@ -83,7 +83,7 @@ func (s *Server) uploadBackup(w http.ResponseWriter, r *http.Request) error {
 		if err := s.registerKey(ctx, tx, key, kindBackup); err != nil {
 			return err
 		}
-		// Uploads with the same key take turns, so two at once can't both keep five and leave six.
+		// Uploads with the same key take turns, so two at once can't each keep three and leave four.
 		if _, err := tx.Exec(ctx, "SELECT 1 FROM access_keys WHERE key_hash = $1 FOR UPDATE", key); err != nil {
 			return err
 		}
@@ -119,7 +119,7 @@ func (s *Server) uploadBackup(w http.ResponseWriter, r *http.Request) error {
 			info.ID, key, s.now(), n, format, oid); err != nil {
 			return err
 		}
-		// R11.9a: keep the newest five. Deleting a row also deletes its data (trigger in migration V3).
+		// R11.9a: keep the newest three. Deleting a row also deletes its data (trigger in migration V3).
 		_, err = exec(ctx, tx, `
 			DELETE FROM backups WHERE key_hash = $1 AND id NOT IN (
 				SELECT id FROM backups WHERE key_hash = $1 ORDER BY seq DESC LIMIT $2)`,
