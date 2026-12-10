@@ -59,8 +59,8 @@ whole. Measured with 8 phones each sending and then fetching 32 MiB backups at o
 | 2 GB (default) | 1 GB | 128 MB | 128 MB | 10 | 4 |
 | 1 GB | 448 MB | 96 MB | 64 MB | 4 | 2 |
 
-A 1 GB server works for testing and a modest number of weddings. Uncomment `COMPOSE_FILE` in `.env` to load
-`deploy/compose.1gb.yml`, and add swap so a busy moment slows down rather than stops:
+A 1 GB server can hold thousands of weddings (see below). To use one, uncomment `COMPOSE_FILE` in `.env` to
+load `deploy/compose.1gb.yml`, and add swap so a busy moment slows down rather than stops:
 
 ```bash
 sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
@@ -70,7 +70,36 @@ sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapf
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ```
 
-On either size, disk space is what runs out first: each backup key keeps up to 3 backups of up to 32 MiB.
+#### How many weddings a 1 GB server can hold
+
+These are estimates, for a 1 GB Linode (one shared CPU core, 25 GB of disk, about 18 GB of it free for data).
+They assume a typical group of 13 phones (2 partners, a Day-of Coordinator, 4 viewers and 6 vendors) and
+leave out photos (SRS S8). Data unused for 12 months is deleted (R11.9d), so they count weddings that are
+being planned or have just happened.
+
+**Requests.** With the 1 GB settings limited to one CPU core, the server answered about 1,300 sync requests
+a second before slowing down. A shared Linode core may be slower, so plan on about 500 a second.
+
+| | Requests per wedding | Weddings at about 500 requests a second |
+|---|---|---|
+| Planning (phones sync about every 15 minutes, R11.4b) | 3–4 a minute | about 8,000 |
+| Wedding day (each phone syncs about once a minute) | about 1 a second | about 500 on the same day |
+| Wedding day, every phone at its 60-a-minute limit | about 13 a second | about 40 on the same day |
+
+**Disk.** Backups take almost all of it: sync messages are deleted once fetched, or after 30 days. Each
+backup key keeps its 3 newest backups (R11.9a). Assuming the partners and the coordinator use cloud backup
+(9 backups per wedding), plus half again for space the database frees and reuses:
+
+| Size of each backup | Per wedding | Weddings that fit |
+|---|---|---|
+| 100 KB (a large plan, as compressed text) | about 1.5 MB | about 12,000 |
+| 500 KB (with long notes) | about 7 MB | about 2,500 |
+| 32 MiB (the maximum, e.g. with photos) | about 450 MB | about 40 |
+
+So without photos the CPU, at about 8,000 weddings, is the limit before the disk; with large backups, the
+disk is. Backup sizes here are estimated from the data model, not measured: check the size of a real
+backup to refine them. A 2 GB server has more memory for PostgreSQL's cache but the same CPU and a larger
+disk (50 GB on Linode at the time of writing), so it holds about twice as many backups.
 
 ### Running the clean-up job by hand
 
