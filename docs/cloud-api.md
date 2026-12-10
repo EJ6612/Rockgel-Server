@@ -88,7 +88,7 @@ answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` 
 {
   "service": "rockgel-server",
   "apiVersion": 1,
-  "serverVersion": "0.1.0",
+  "serverVersion": "0.2.0",
   "maxBackupBytes": 33554432,
   "maxMessageBytes": 4194304,
   "backupsKept": 5,
