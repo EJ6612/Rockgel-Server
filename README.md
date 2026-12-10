@@ -126,6 +126,9 @@ This serves plain HTTP on port 8080, for development only. Put Caddy in front fo
 
 ## Licence
 
-GNU Affero General Public License, version 3 or later (AGPL-3.0-or-later). If you run a modified copy of this
+Copyright (C) 2026 Elijah Dodge
+
+GNU Affero General Public License, version 3 or later (AGPL-3.0-or-later); the full text is in
+[LICENSE](LICENSE). If you run a modified copy of this
 server for other people, you must offer them your modified source; set `ROCKGEL_SOURCE_URL` in `.env` to
 where it is.
