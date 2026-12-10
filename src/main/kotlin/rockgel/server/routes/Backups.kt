@@ -10,6 +10,7 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.Serializable
 import rockgel.server.Deps
 import rockgel.server.KeyKind
@@ -22,6 +23,8 @@ import rockgel.server.notFound
 import rockgel.server.receiveBytesLimited
 import rockgel.server.registerKey
 import rockgel.server.requireKey
+import rockgel.server.tooLarge
+import io.ktor.server.request.contentLength
 import java.util.UUID
 
 const val BACKUP_FORMAT_HEADER = "Rockgel-Backup-Format"
@@ -41,28 +44,32 @@ fun Route.backupRoutes(deps: Deps) {
         val key = deps.authenticate(call)
         val format = call.request.headers[BACKUP_FORMAT_HEADER]?.toIntOrNull()
             ?.takeIf { it in 1..1_000_000 } ?: badRequest("missing $BACKUP_FORMAT_HEADER header")
-        val data = call.receiveBytesLimited(Limits.MAX_BACKUP_BYTES)
-        if (data.isEmpty()) badRequest("empty backup")
-        val info = db.tx { c ->
-            // The first upload with a new key registers it (no accounts: R11.7f).
-            c.registerKey(key, KeyKind.BACKUP, clock)
-            val id = UUID.randomUUID()
-            val now = clock.instant()
-            c.update(
-                "INSERT INTO backups (id, key_hash, created_at, size_bytes, format_version, data) VALUES (?, ?, ?, ?, ?, ?)",
-                id, key, now, data.size, format, data,
-            )
-            // Keep only the newest five (R11.9a).
-            c.update(
-                """
-                DELETE FROM backups WHERE key_hash = ? AND id NOT IN (
-                    SELECT id FROM backups WHERE key_hash = ? ORDER BY seq DESC LIMIT ?)
-                """.trimIndent(),
-                key, key, Limits.BACKUPS_KEPT,
-            )
-            BackupInfo(id.toString(), now.toString(), data.size, format)
+        // Refuse an oversized backup at once, without waiting for a transfer slot.
+        call.request.contentLength()?.let { if (it > Limits.MAX_BACKUP_BYTES) tooLarge(Limits.MAX_BACKUP_BYTES) }
+        deps.backupTransfers.withPermit {
+            val data = call.receiveBytesLimited(Limits.MAX_BACKUP_BYTES)
+            if (data.isEmpty()) badRequest("empty backup")
+            val info = db.tx { c ->
+                // The first upload with a new key registers it (no accounts: R11.7f).
+                c.registerKey(key, KeyKind.BACKUP, clock)
+                val id = UUID.randomUUID()
+                val now = clock.instant()
+                c.update(
+                    "INSERT INTO backups (id, key_hash, created_at, size_bytes, format_version, data) VALUES (?, ?, ?, ?, ?, ?)",
+                    id, key, now, data.size, format, data,
+                )
+                // Keep only the newest five (R11.9a).
+                c.update(
+                    """
+                    DELETE FROM backups WHERE key_hash = ? AND id NOT IN (
+                        SELECT id FROM backups WHERE key_hash = ? ORDER BY seq DESC LIMIT ?)
+                    """.trimIndent(),
+                    key, key, Limits.BACKUPS_KEPT,
+                )
+                BackupInfo(id.toString(), now.toString(), data.size, format)
+            }
+            call.respond(HttpStatusCode.Created, info)
         }
-        call.respond(HttpStatusCode.Created, info)
     }
 
     get("/v1/backups") {
@@ -87,14 +94,16 @@ fun Route.backupRoutes(deps: Deps) {
     get("/v1/backups/{id}") {
         val key = deps.authenticate(call)
         val id = parseUuid(call.parameters["id"])
-        val found = db.tx { c ->
-            c.requireKey(key, KeyKind.BACKUP, clock)
-            c.queryOne("SELECT data, format_version FROM backups WHERE key_hash = ? AND id = ?", key, id) { rs ->
-                rs.getBytes(1) to rs.getInt(2)
-            }
-        } ?: notFound("no such backup")
-        call.response.header(BACKUP_FORMAT_HEADER, found.second.toString())
-        call.respondBytes(found.first, ContentType.Application.OctetStream)
+        deps.backupTransfers.withPermit {
+            val found = db.tx { c ->
+                c.requireKey(key, KeyKind.BACKUP, clock)
+                c.queryOne("SELECT data, format_version FROM backups WHERE key_hash = ? AND id = ?", key, id) { rs ->
+                    rs.getBytes(1) to rs.getInt(2)
+                }
+            } ?: notFound("no such backup")
+            call.response.header(BACKUP_FORMAT_HEADER, found.second.toString())
+            call.respondBytes(found.first, ContentType.Application.OctetStream)
+        }
     }
 
     delete("/v1/backups/{id}") {

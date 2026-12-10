@@ -2,6 +2,7 @@
 package rockgel.server
 
 import io.ktor.server.application.ApplicationCall
+import kotlinx.coroutines.sync.Semaphore
 import rockgel.server.db.Db
 import java.time.Clock
 
@@ -10,7 +11,14 @@ class Deps(
     val db: Db,
     val clock: Clock,
     val rateLimiter: RateLimiter = RateLimiter(Limits.REQUESTS_PER_MINUTE, clock),
+    maxBackupTransfers: Int = 4,
 ) {
+    /**
+     * Backups are up to 32 MiB and pass through memory on their way to and from the database, so only a few
+     * move at once. This keeps memory use bounded on a small server; extra requests wait, they don't fail.
+     */
+    val backupTransfers = Semaphore(maxBackupTransfers)
+
     /**
      * Counts the request against its key's rate limit, then returns SHA-256 of the key.
      * A missing or malformed key gives 401 (R11.8d). Whether the key is known is checked later,

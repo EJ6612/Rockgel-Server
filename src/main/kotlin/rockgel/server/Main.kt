@@ -22,7 +22,7 @@ private val log = LoggerFactory.getLogger("rockgel")
  */
 fun main(args: Array<String>) {
     val config = Config.fromEnvironment()
-    val db = Db.connect(config.databaseUrl, config.databaseUser, config.databasePassword)
+    val db = Db.connect(config.databaseUrl, config.databaseUser, config.databasePassword, config.databasePoolSize)
     db.migrate()
 
     when (args.firstOrNull() ?: "serve") {
@@ -42,7 +42,7 @@ fun main(args: Array<String>) {
 }
 
 private fun serve(config: Config, db: Db) {
-    val deps = Deps(db, Clock.systemUTC())
+    val deps = Deps(db, Clock.systemUTC(), maxBackupTransfers = config.maxBackupTransfers)
     val server = embeddedServer(Netty, port = config.port, host = config.host) {
         rockgel(deps)
         launch {
@@ -58,5 +58,9 @@ private fun serve(config: Config, db: Db) {
         }
     }
     log.info("Rockgel server {} listening on {}:{}", BuildInfo.VERSION, config.host, config.port)
+    log.info(
+        "Memory: max heap {} MB, {} database connections, {} backup transfers at once",
+        Runtime.getRuntime().maxMemory() / (1024 * 1024), config.databasePoolSize, config.maxBackupTransfers,
+    )
     server.start(wait = true)
 }

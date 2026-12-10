@@ -2,10 +2,23 @@
 # The whole Rockgel server: PostgreSQL, the API, and Caddy for HTTPS (R11.10b).
 #   cp .env.example .env    # then set ROCKGEL_DOMAIN and ROCKGEL_DB_PASSWORD
 #   docker compose up -d
+#
+# Memory: these settings are for a server with 2 GB of RAM. On a 1 GB server, also load
+# deploy/compose.1gb.yml (uncomment COMPOSE_FILE in .env) and add swap; see README "Server size".
 services:
   db:
     image: postgres:17-alpine
     restart: unless-stopped
+    # Tuned for 2 GB of RAM in total.
+    command: >-
+      postgres
+      -c shared_buffers=256MB
+      -c effective_cache_size=1GB
+      -c work_mem=4MB
+      -c maintenance_work_mem=64MB
+      -c max_connections=30
+    shm_size: 128m
+    mem_limit: 640m
     environment:
       POSTGRES_DB: rockgel
       POSTGRES_USER: rockgel
@@ -30,6 +43,13 @@ services:
       ROCKGEL_DATABASE_USER: rockgel
       ROCKGEL_DATABASE_PASSWORD: ${ROCKGEL_DB_PASSWORD}
       ROCKGEL_SOURCE_URL: ${ROCKGEL_SOURCE_URL:-https://github.com/ej6612/rockgel-server}
+      # Tuned for 2 GB of RAM in total: a 640 MB Java heap, 10 database connections, and 4 backups moving
+      # at once (each can briefly use about 100 MB).
+      JAVA_OPTS: >-
+        -Xms128m -Xmx640m -XX:+UseG1GC -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=64m -Xss512k
+      ROCKGEL_DB_POOL_SIZE: "10"
+      ROCKGEL_MAX_BACKUP_TRANSFERS: "4"
+    mem_limit: 900m
     depends_on:
       db: { condition: service_healthy }
     # Not published: only Caddy can reach it, so every request arrives over HTTPS.
@@ -50,6 +70,7 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
+    mem_limit: 128m
     networks: [internal, public]
     logging: *logging
 
