@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Invites (R11.2, R11.8a): create, request, approve.
+//
+// The invite link carries a one-time secret S that the server never sees (R11.6d). Both phones derive an
+// invite token T from S; the server stores only SHA-256(T). The joining phone has no access key yet, so for
+// its two calls T itself is the credential. The join request and the approval are encrypted with keys from
+// S, and nothing is shared until the inviter approves (R11.2d, R11.6g).
+//
+// An unknown, used, declined, cancelled or expired token all answer 410 Gone, so the server says nothing
+// about which invites ever existed.
+
+type createInviteRequest struct {
+	Token string `json:"token"`
+}
+type inviteCreated struct {
+	ExpiresAt string `json:"expiresAt"`
+}
+type inviteStatusBody struct {
+	State       string  `json:"state"`
+	ExpiresAt   string  `json:"expiresAt"`
+	JoinRequest *string `json:"joinRequest"`
+}
+type pendingBody struct {
+	State string `json:"state"`
+}
+
+type invite struct {
+	creator     []byte
+	state       string
+	expiresAt   time.Time
+	joinRequest []byte
+	approval    []byte
+}
+
+// liveInvite locks and returns the invite, or nil if it doesn't exist or has expired.
+func (s *Server) liveInvite(ctx context.Context, tx pgx.Tx, tokenHash []byte) (*invite, error) {
+	var inv invite
+	err := tx.QueryRow(ctx,
+		"SELECT creator_key_hash, state, expires_at, join_request, approval FROM invites WHERE token_hash = $1 FOR UPDATE",
+		tokenHash).Scan(&inv.creator, &inv.state, &inv.expiresAt, &inv.joinRequest, &inv.approval)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !inv.expiresAt.After(s.now()) {
+		return nil, nil
+	}
+	return &inv, nil
+}
+
+// inviterInvite returns the invite if key is the one that created it.
+func (s *Server) inviterInvite(ctx context.Context, tx pgx.Tx, tokenHash, key []byte) (*invite, error) {
+	if err := s.requireKey(ctx, tx, key, kindSync); err != nil {
+		return nil, err
+	}
+	inv, err := s.liveInvite(ctx, tx, tokenHash)
+	if err != nil {
+		return nil, err
+	}
+	if inv == nil {
+		return nil, errGone()
+	}
+	if !bytes.Equal(inv.creator, key) {
+		return nil, errForbidden("only the key that made this invite can manage it")
+	}
+	return inv, nil
+}
+
+// joinerToken rate-limits by the token, then returns its hash. For the joiner, the token is the credential.
+func (s *Server) joinerToken(r *http.Request) ([]byte, error) {
+	text := r.PathValue("token")
+	if err := s.limiter.check("invite:" + encode(sum256([]byte(text)))); err != nil {
+		return nil, err
+	}
+	token, ok := decode(text, 32)
+	if !ok {
+		return nil, errGone()
+	}
+	return sum256(token), nil
+}
+
+// inviterCall: the inviter's key (rate-limited first), then the token's hash.
+func (s *Server) inviterCall(r *http.Request) (key, tokenHash []byte, err error) {
+	if key, err = s.authenticate(r); err != nil {
+		return nil, nil, err
+	}
+	token, ok := decode(r.PathValue("token"), 32)
+	if !ok {
+		return nil, nil, errGone()
+	}
+	return key, sum256(token), nil
+}
+
+// createInvite opens an invite for 72 hours. Only the creating phone can see and answer its request.
+func (s *Server) createInvite(w http.ResponseWriter, r *http.Request) error {
+	key, err := s.authenticate(r)
+	if err != nil {
+		return err
+	}
+	var req createInviteRequest
+	if err := readJSON(w, r, &req); err != nil {
+		return err
+	}
+	token, ok := decode(req.Token, 32)
+	if !ok {
+		return errBadRequest("token must be 32 bytes, base64url")
+	}
+	expires := s.now().Add(InviteTTL)
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		ctx := r.Context()
+		if err := s.requireKey(ctx, tx, key, kindSync); err != nil {
+			return err
+		}
+		n, err := exec(ctx, tx, `
+			INSERT INTO invites (token_hash, creator_key_hash, state, expires_at) VALUES ($1, $2, 'open', $3)
+			ON CONFLICT (token_hash) DO NOTHING`, sum256(token), key, expires)
+		if err == nil && n == 0 {
+			return errConflict("invite already exists")
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusCreated, inviteCreated{expires.UTC().Format(time.RFC3339Nano)})
+	return nil
+}
+
+// requestInvite: the joiner sends the encrypted join request. Works once.
+func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
+	tokenHash, err := s.joinerToken(r)
+	if err != nil {
+		return err
+	}
+	body, err := readBody(w, r, MaxInviteBlobBytes)
+	if err != nil {
+		return err
+	}
+	if len(body) == 0 {
+		return errBadRequest("empty join request")
+	}
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		inv, err := s.liveInvite(r.Context(), tx, tokenHash)
+		if err != nil {
+			return err
+		}
+		if inv == nil || inv.state != "open" {
+			return errGone()
+		}
+		_, err = exec(r.Context(), tx, "UPDATE invites SET state = 'requested', join_request = $1 WHERE token_hash = $2", body, tokenHash)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusAccepted, pendingBody{"requested"})
+	return nil
+}
+
+// inviteResponse: the joiner waits. 202 while waiting, 200 with the encrypted approval (once), 410 if declined.
+func (s *Server) inviteResponse(w http.ResponseWriter, r *http.Request) error {
+	tokenHash, err := s.joinerToken(r)
+	if err != nil {
+		return err
+	}
+	var approval []byte
+	var state string
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		inv, err := s.liveInvite(r.Context(), tx, tokenHash)
+		if err != nil {
+			return err
+		}
+		if inv == nil {
+			return errGone()
+		}
+		state = inv.state
+		if state != "approved" {
+			return nil
+		}
+		approval = inv.approval
+		_, err = exec(r.Context(), tx, "DELETE FROM invites WHERE token_hash = $1", tokenHash) // used: R11.9c
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if approval == nil {
+		writeJSON(w, http.StatusAccepted, pendingBody{state})
+		return nil
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = w.Write(approval)
+	return nil
+}
+
+// inviteStatus: the inviter checks whether someone has asked to join, and reads their encrypted request.
+func (s *Server) inviteStatus(w http.ResponseWriter, r *http.Request) error {
+	key, tokenHash, err := s.inviterCall(r)
+	if err != nil {
+		return err
+	}
+	var inv *invite
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		inv, err = s.inviterInvite(r.Context(), tx, tokenHash, key)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	body := inviteStatusBody{State: inv.state, ExpiresAt: inv.expiresAt.UTC().Format(time.RFC3339Nano)}
+	if inv.joinRequest != nil {
+		jr := encode(inv.joinRequest)
+		body.JoinRequest = &jr
+	}
+	writeJSON(w, http.StatusOK, body)
+	return nil
+}
+
+// approveInvite stores the encrypted welcome (group secret, roster, server address) for the joiner.
+func (s *Server) approveInvite(w http.ResponseWriter, r *http.Request) error {
+	key, tokenHash, err := s.inviterCall(r)
+	if err != nil {
+		return err
+	}
+	body, err := readBody(w, r, MaxInviteBlobBytes)
+	if err != nil {
+		return err
+	}
+	if len(body) == 0 {
+		return errBadRequest("empty approval")
+	}
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		inv, err := s.inviterInvite(r.Context(), tx, tokenHash, key)
+		if err != nil {
+			return err
+		}
+		if inv.state != "requested" {
+			return errConflict("nobody has asked to join with this invite yet")
+		}
+		_, err = exec(r.Context(), tx, "UPDATE invites SET state = 'approved', approval = $1 WHERE token_hash = $2", body, tokenHash)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// endInvite declines (R11.2d: a declined request ends the invite) or cancels (R11.2b).
+func (s *Server) endInvite(w http.ResponseWriter, r *http.Request) error {
+	key, tokenHash, err := s.inviterCall(r)
+	if err != nil {
+		return err
+	}
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		if _, err := s.inviterInvite(r.Context(), tx, tokenHash, key); err != nil {
+			return err
+		}
+		_, err := exec(r.Context(), tx, "DELETE FROM invites WHERE token_hash = $1", tokenHash)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) declineInvite(w http.ResponseWriter, r *http.Request) error {
+	return s.endInvite(w, r)
+}
+func (s *Server) cancelInvite(w http.ResponseWriter, r *http.Request) error { return s.endInvite(w, r) }

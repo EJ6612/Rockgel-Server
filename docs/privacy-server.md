@@ -1,0 +1,36 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+# What the Rockgel server stores, and for how long
+
+This is the server section of Rockgel's privacy policy (SRS R11.10c). It applies to the Rockgel server and to
+any copy run from this repository without changes.
+
+The server is only used if you turn on online sync or cloud backup. Both are off until you choose to turn
+them on.
+
+## What the server can't see
+
+Everything your phone sends is encrypted on the phone first, with keys the server never has. The server can't
+read your wedding plan, your vendors, your checklists, or anyone's name. It has no accounts: no email
+addresses, phone numbers or passwords. It can't add anyone to your wedding.
+
+## What it stores
+
+| What | Why | Kept |
+|---|---|---|
+| Encrypted cloud backups, with their date, size and format version | So you can restore them | Your 5 newest. All of them are deleted if not used for 12 months, or when you tap "Delete all" |
+| Encrypted sync messages | So your group's phones can exchange changes | Until every phone has fetched them, and never more than 30 days |
+| Encrypted invite requests | So someone you invite can join | Until used, declined or cancelled, and never more than 72 hours |
+| Mailbox addresses | So phones know where to send changes | Until replaced, or 12 months without use |
+| A one-way hash of each access key, and the day it was last used | To check that a request comes from your phone | 12 months without use |
+
+## What it can still see while you're connected
+
+Like any server you connect to, it can see your phone's IP address while connected, how big each message or
+backup is, and when it was sent. It doesn't write IP addresses or request contents to any log, and its web
+server keeps no access log.
+
+## No third parties
+
+The server uses no analytics, advertising, error-tracking, content delivery or push services. The only
+outside service involved is Let's Encrypt, which issues the server's HTTPS certificate and never sees your
+data. The server is hosted by Linode (Akamai Cloud) in Toronto, Canada.

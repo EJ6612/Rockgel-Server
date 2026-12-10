@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The whole Rockgel server: PostgreSQL, the API, and Caddy for HTTPS (R11.10b).
+#   cp .env.example .env    # then set ROCKGEL_DOMAIN and ROCKGEL_DB_PASSWORD
+#   docker compose up -d
+#
+# Memory: these settings are for a server with 2 GB of RAM. On a 1 GB server, also load
+# deploy/compose.1gb.yml (uncomment COMPOSE_FILE in .env) and add swap; see README "Server size".
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    # Tuned for 2 GB of RAM in total. PostgreSQL gets most of it: backups pass through it in
+    # 256 KiB pieces, and its cache is what keeps the API quick.
+    command: >-
+      postgres
+      -c shared_buffers=384MB
+      -c effective_cache_size=1GB
+      -c work_mem=4MB
+      -c maintenance_work_mem=64MB
+      -c max_connections=30
+    shm_size: 128m
+    mem_limit: 1g
+    environment:
+      POSTGRES_DB: rockgel
+      POSTGRES_USER: rockgel
+      POSTGRES_PASSWORD: ${ROCKGEL_DB_PASSWORD:?set ROCKGEL_DB_PASSWORD in .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "rockgel", "-d", "rockgel"]
+      interval: 5s
+      retries: 20
+    logging: &logging
+      driver: local
+      options: { max-size: "10m", max-file: "3" }
+
+  server:
+    build: .
+    image: rockgel-server:local
+    restart: unless-stopped
+    environment:
+      ROCKGEL_DATABASE_URL: postgres://db:5432/rockgel?sslmode=disable
+      ROCKGEL_DATABASE_USER: rockgel
+      ROCKGEL_DATABASE_PASSWORD: ${ROCKGEL_DB_PASSWORD}
+      ROCKGEL_SOURCE_URL: ${ROCKGEL_SOURCE_URL:-https://github.com/ej6612/rockgel-server}
+      # Tuned for 2 GB of RAM in total: 10 database connections and 4 backups moving at once.
+      # Backups are streamed, never held whole, so the API stays small: measured at 22 MB with
+      # 8 clients sending and fetching 32 MiB backups at once. GOMEMLIMIT is a soft target for Go's
+      # garbage collector, set below mem_limit.
+      GOMEMLIMIT: 96MiB
+      ROCKGEL_DB_POOL_SIZE: "10"
+      ROCKGEL_MAX_BACKUP_TRANSFERS: "4"
+    mem_limit: 128m
+    depends_on:
+      db: { condition: service_healthy }
+    # Not published: only Caddy can reach it, so every request arrives over HTTPS.
+    networks: [internal]
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [server]
+    ports:
+      - "80:80"     # only for Let's Encrypt; every other plain-HTTP request is dropped
+      - "443:443"
+    environment:
+      ROCKGEL_DOMAIN: ${ROCKGEL_DOMAIN:?set ROCKGEL_DOMAIN in .env}
+      ROCKGEL_TLS: ${ROCKGEL_TLS:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    mem_limit: 128m
+    networks: [internal, public]
+    logging: *logging
+
+networks:
+  internal:
+    internal: true   # the database and API have no internet access at all
+  public: {}
+
+volumes:
+  db-data: {}
+  caddy-data: {}
+  caddy-config: {}

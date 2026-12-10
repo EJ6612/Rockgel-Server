@@ -1,0 +1,4 @@
+/rockgel-server
+*.test
+*.out
+.env

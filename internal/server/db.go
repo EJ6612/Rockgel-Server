@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+import (
+	"context"
+	"embed"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed migrations/*.sql
+var migrationFS embed.FS
+
+// The numbered scripts in migrations/, applied in order, each once.
+var migrations = []struct {
+	version int
+	file    string
+}{
+	{1, "V1__init.sql"},
+	{2, "V2__writer_role.sql"},
+	{3, "V3__backups_as_large_objects.sql"},
+}
+
+// Connect opens a connection pool to PostgreSQL.
+func Connect(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
+	pc, err := pgxpool.ParseConfig(cfg.DatabaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("database URL: %w", err)
+	}
+	if cfg.DatabaseUser != "" {
+		pc.ConnConfig.User = cfg.DatabaseUser
+	}
+	if cfg.DatabasePassword != "" {
+		pc.ConnConfig.Password = cfg.DatabasePassword
+	}
+	if cfg.DBPoolSize > 0 {
+		pc.MaxConns = int32(cfg.DBPoolSize)
+	}
+	return pgxpool.NewWithConfig(ctx, pc)
+}
+
+// Migrate applies the migrations that have not run yet.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(7426345)"); err != nil { // one migrator at a time
+			return err
+		}
+		if _, err := tx.Exec(ctx, "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)"); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, "SELECT version FROM schema_version")
+		if err != nil {
+			return err
+		}
+		applied, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+		if err != nil {
+			return err
+		}
+		done := map[int]bool{}
+		for _, v := range applied {
+			done[int(v)] = true
+		}
+		for _, m := range migrations {
+			if done[m.version] {
+				continue
+			}
+			sql, err := migrationFS.ReadFile("migrations/" + m.file)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, string(sql)); err != nil { // no arguments: simple protocol, many statements
+				return fmt.Errorf("migration %s: %w", m.file, err)
+			}
+			if _, err := tx.Exec(ctx, "INSERT INTO schema_version (version) VALUES ($1)", m.version); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// inTx runs fn in one transaction. Returning an error, including an *apiError, rolls it back.
+func (s *Server) inTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, s.pool, fn)
+}
+
+// exec runs a statement and returns how many rows it changed.
+func exec(ctx context.Context, tx pgx.Tx, sql string, args ...any) (int64, error) {
+	tag, err := tx.Exec(ctx, sql, args...)
+	return tag.RowsAffected(), err
+}
