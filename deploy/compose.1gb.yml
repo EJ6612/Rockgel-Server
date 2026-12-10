@@ -1,29 +1,26 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Settings for a server with 1 GB of RAM, loaded on top of docker-compose.yml. Turn on in .env with:
 #   COMPOSE_FILE=docker-compose.yml:deploy/compose.1gb.yml
-# Also add swap. Fine for testing and a handful of weddings; use 2 GB for more.
-# Measured: the API peaked at ~470-500 MB with 8 clients sending 32 MiB backups at once, hence its limit.
+# Also add swap. Fine for testing and a modest number of weddings; use 2 GB for more.
 services:
   db:
     command: >-
       postgres
-      -c shared_buffers=64MB
-      -c effective_cache_size=256MB
+      -c shared_buffers=128MB
+      -c effective_cache_size=384MB
       -c work_mem=2MB
       -c maintenance_work_mem=32MB
       -c max_connections=12
     shm_size: 64m
-    mem_limit: 200m
+    mem_limit: 448m
 
   server:
     environment:
-      # A 288 MB heap with the lighter serial collector, 4 database connections, and 2 backups at once.
-      JAVA_OPTS: >-
-        -Xmx288m -XX:+UseSerialGC -XX:MaxMetaspaceSize=96m -XX:ReservedCodeCacheSize=32m -Xss512k
-        -XX:CICompilerCount=2
+      # 4 database connections and 2 backups at once.
+      GOMEMLIMIT: 48MiB
       ROCKGEL_DB_POOL_SIZE: "4"
       ROCKGEL_MAX_BACKUP_TRANSFERS: "2"
-    mem_limit: 560m
+    mem_limit: 64m
 
   caddy:
-    mem_limit: 48m
+    mem_limit: 64m

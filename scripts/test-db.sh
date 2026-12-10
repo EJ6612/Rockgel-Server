@@ -12,4 +12,4 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
     postgres:17-alpine >/dev/null
   until docker exec "$NAME" pg_isready -U rockgel -d rockgel_test >/dev/null 2>&1; do sleep 1; done
 fi
-echo "export ROCKGEL_TEST_DATABASE_URL='jdbc:postgresql://127.0.0.1:55432/rockgel_test?user=rockgel&password=rockgel'"
+echo "export ROCKGEL_TEST_DATABASE_URL='postgres://rockgel:rockgel@127.0.0.1:55432/rockgel_test?sslmode=disable'"

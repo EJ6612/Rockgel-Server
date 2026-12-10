@@ -256,4 +256,4 @@ already collected.
 ## Checks against SRS Table 4.7
 
 `scripts/api-check.sh` sends each request in Table 4.7 with curl to a running server and prints the answers.
-The same cases run as automated tests in `src/test/kotlin/rockgel/server/ApiTest.kt`.
+The same cases run as automated tests in `internal/server/api_test.go`.

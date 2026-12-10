@@ -48,13 +48,37 @@ certificate on the test phones (found with
 `docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt`), or they will refuse the server, as
 R11.11b requires.
 
+### Server size
+
+The defaults are for a server with **2 GB of RAM**. Most of it goes to PostgreSQL, whose cache keeps the API
+quick; the API itself is small, because backups are streamed through it in 256 KiB pieces rather than held
+whole. Measured with 8 phones each sending and then fetching 32 MiB backups at once, the API peaked at 22 MB.
+
+| | PostgreSQL | API | Caddy | Database connections | Backups moving at once |
+|---|---|---|---|---|---|
+| 2 GB (default) | 1 GB | 128 MB | 128 MB | 10 | 4 |
+| 1 GB | 448 MB | 64 MB | 64 MB | 4 | 2 |
+
+A 1 GB server works for testing and a modest number of weddings. Uncomment `COMPOSE_FILE` in `.env` to load
+`deploy/compose.1gb.yml`, and add swap so a busy moment slows down rather than stops:
+
+```bash
+sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+```
+
+```bash
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
+
+On either size, disk space is what runs out first: each backup key keeps up to 5 backups of up to 32 MiB.
+
 ### Running the clean-up job by hand
 
 The server deletes expired data every hour (R11.9). To run it at once, or as if it were a later date
 (T-R11b step 9):
 
 ```bash
-docker compose exec server /opt/rockgel-server/bin/rockgel-server cleanup --now=2028-01-01T00:00:00Z
+docker compose exec server /rockgel-server cleanup -now 2028-01-01T00:00:00Z
 ```
 
 ### Checking a server against SRS Table 4.7
@@ -65,16 +89,17 @@ scripts/api-check.sh https://<your domain>
 
 ## Development
 
-Requires JDK 21. The server is Kotlin with [Ktor](https://ktor.io/) on PostgreSQL. Its only runtime
-dependencies are Ktor, the PostgreSQL JDBC driver, HikariCP and SLF4J, with no analytics, error tracking, CDN or
-push service (T-R11b step 18). List them with `./gradlew dependencies --configuration runtimeClasspath`.
+Requires [Go](https://go.dev/dl/) 1.25 or later. The server uses Go's standard library for HTTP and
+[pgx](https://github.com/jackc/pgx) for PostgreSQL; that is its only outside dependency, with no analytics,
+error tracking, CDN or push service (T-R11b step 18). List the full set with `go list -m all`.
 
 | Path | What |
 |---|---|
-| `src/main/kotlin/rockgel/server/routes/` | The API: backups, mailboxes, invites, info |
-| `src/main/kotlin/rockgel/server/Cleanup.kt` | Deleting data past its limits (R11.9) |
-| `src/main/resources/db/` | Database schema |
-| `src/test/kotlin/` | Tests, including each row of SRS Table 4.7 |
+| `cmd/rockgel-server/` | The program: `serve`, `migrate`, `cleanup` |
+| `internal/server/` | The API: backups, mailboxes, invites, info |
+| `internal/server/cleanup.go` | Deleting data past its limits (R11.9) |
+| `internal/server/migrations/` | Database schema |
+| `internal/server/api_test.go` | Tests, including each row of SRS Table 4.7 |
 | `deploy/Caddyfile` | HTTPS, refusing plain HTTP, no access logs |
 | `scripts/` | Test database, API check |
 
@@ -87,14 +112,14 @@ eval "$(scripts/test-db.sh)"
 ```
 
 ```bash
-./gradlew test
+go test ./...
 ```
 
 ### Running locally without Docker
 
 ```bash
-ROCKGEL_DATABASE_URL=jdbc:postgresql://localhost:5432/rockgel ROCKGEL_DATABASE_USER=rockgel \
-ROCKGEL_DATABASE_PASSWORD=... ./gradlew run
+ROCKGEL_DATABASE_URL='postgres://localhost:5432/rockgel?sslmode=disable' ROCKGEL_DATABASE_USER=rockgel \
+ROCKGEL_DATABASE_PASSWORD=... go run ./cmd/rockgel-server
 ```
 
 This serves plain HTTP on port 8080, for development only. Put Caddy in front for anything else.

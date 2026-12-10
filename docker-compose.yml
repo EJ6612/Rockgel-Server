@@ -9,16 +9,17 @@ services:
   db:
     image: postgres:17-alpine
     restart: unless-stopped
-    # Tuned for 2 GB of RAM in total.
+    # Tuned for 2 GB of RAM in total. PostgreSQL gets most of it: backups pass through it in
+    # 256 KiB pieces, and its cache is what keeps the API quick.
     command: >-
       postgres
-      -c shared_buffers=256MB
+      -c shared_buffers=384MB
       -c effective_cache_size=1GB
       -c work_mem=4MB
       -c maintenance_work_mem=64MB
       -c max_connections=30
     shm_size: 128m
-    mem_limit: 640m
+    mem_limit: 1g
     environment:
       POSTGRES_DB: rockgel
       POSTGRES_USER: rockgel
@@ -39,17 +40,18 @@ services:
     image: rockgel-server:local
     restart: unless-stopped
     environment:
-      ROCKGEL_DATABASE_URL: jdbc:postgresql://db:5432/rockgel
+      ROCKGEL_DATABASE_URL: postgres://db:5432/rockgel?sslmode=disable
       ROCKGEL_DATABASE_USER: rockgel
       ROCKGEL_DATABASE_PASSWORD: ${ROCKGEL_DB_PASSWORD}
       ROCKGEL_SOURCE_URL: ${ROCKGEL_SOURCE_URL:-https://github.com/ej6612/rockgel-server}
-      # Tuned for 2 GB of RAM in total: a 640 MB Java heap, 10 database connections, and 4 backups moving
-      # at once (each can briefly use about 100 MB).
-      JAVA_OPTS: >-
-        -Xms128m -Xmx640m -XX:+UseG1GC -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=64m -Xss512k
+      # Tuned for 2 GB of RAM in total: 10 database connections and 4 backups moving at once.
+      # Backups are streamed, never held whole, so the API stays small: measured at 22 MB with
+      # 8 clients sending and fetching 32 MiB backups at once. GOMEMLIMIT is a soft target for Go's
+      # garbage collector, set below mem_limit.
+      GOMEMLIMIT: 96MiB
       ROCKGEL_DB_POOL_SIZE: "10"
       ROCKGEL_MAX_BACKUP_TRANSFERS: "4"
-    mem_limit: 900m
+    mem_limit: 128m
     depends_on:
       db: { condition: service_healthy }
     # Not published: only Caddy can reach it, so every request arrives over HTTPS.
