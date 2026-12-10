@@ -7,6 +7,11 @@ any copy run from this repository without changes.
 The server is only used if you turn on online sync or cloud backup. Both are off until you choose to turn
 them on.
 
+Online sync stops by itself 14 days after your wedding date. The partners and the Day-of Coordinator get
+reminders before it does, and a partner can keep it on for 30 more days. When it stops, your group's phones
+delete its mailboxes from the server, so nothing about your group stays there. Your plan stays on your
+phones, and cloud backup carries on as you set it. See docs/sync-protocol.md, "Sync ends after the wedding".
+
 ## What the server can't see
 
 Everything your phone sends is encrypted on the phone first, with keys the server never has. The server can't
