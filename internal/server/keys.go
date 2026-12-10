@@ -9,19 +9,21 @@ import (
 	"strings"
 )
 
-// Access keys (R11.8b). A phone derives a 32-byte key and sends it as `Authorization: Bearer <base64url>`.
+// Access keys (SRS R11.8b). A phone derives a 32-byte key and sends it as `Authorization: Bearer <base64url>`.
 // The server only ever stores SHA-256 of it. The key is 256 bits of derived key material, so a fast
 // hash is enough; slow, password-style hashing of the recovery code happens on the phone.
 const keyBytes = 32
 
+// sum256 is SHA-256 of b, as a slice.
 func sum256(b []byte) []byte {
 	h := sha256.Sum256(b)
 	return h[:]
 }
 
+// encode is unpadded base64url, the form every id, key and message body takes in the API.
 func encode(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-// decode parses unpadded base64url of exactly n bytes.
+// decode parses unpadded base64url of exactly n bytes. Anything else, including padding, is refused.
 func decode(text string, n int) ([]byte, bool) {
 	if text == "" || len(text) > 64 {
 		return nil, false

@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Invites (R11.2, R11.8a): create, request, approve.
+// Invites (SRS R11.2b–d, R11.8a): create, request, approve, decline, cancel.
 //
 // The invite link carries a one-time secret S that the server never sees (R11.6d). Both phones derive an
 // invite token T from S; the server stores only SHA-256(T). The joining phone has no access key yet, so for
@@ -20,8 +20,10 @@ import (
 // S, and nothing is shared until the inviter approves (R11.2d, R11.6g).
 //
 // An unknown, used, declined, cancelled or expired token all answer 410 Gone, so the server says nothing
-// about which invites ever existed.
+// about which invites ever existed (Table 4.7, "Request an invite that was already used, or is over 72
+// hours old").
 
+// Request and response bodies (docs/cloud-api.md).
 type createInviteRequest struct {
 	Token string `json:"token"`
 }
@@ -37,6 +39,7 @@ type pendingBody struct {
 	State string `json:"state"`
 }
 
+// invite is one row of the invites table.
 type invite struct {
 	creator     []byte
 	state       string
@@ -63,7 +66,8 @@ func (s *Server) liveInvite(ctx context.Context, tx pgx.Tx, tokenHash []byte) (*
 	return &inv, nil
 }
 
-// inviterInvite returns the invite if key is the one that created it.
+// inviterInvite returns the invite if key is the one that created it: only the inviter's phone can see a
+// join request or answer it (R11.2d).
 func (s *Server) inviterInvite(ctx context.Context, tx pgx.Tx, tokenHash, key []byte) (*invite, error) {
 	if err := s.requireKey(ctx, tx, key, kindSync); err != nil {
 		return nil, err
@@ -81,7 +85,8 @@ func (s *Server) inviterInvite(ctx context.Context, tx pgx.Tx, tokenHash, key []
 	return inv, nil
 }
 
-// joinerToken rate-limits by the token, then returns its hash. For the joiner, the token is the credential.
+// joinerToken rate-limits by the token (R11.8d), then returns its hash. For the joiner, who has no access
+// key yet, the token is the credential (R11.8b).
 func (s *Server) joinerToken(r *http.Request) ([]byte, error) {
 	text := r.PathValue("token")
 	if err := s.limiter.check("invite:" + encode(sum256([]byte(text)))); err != nil {
@@ -106,7 +111,7 @@ func (s *Server) inviterCall(r *http.Request) (key, tokenHash []byte, err error)
 	return key, sum256(token), nil
 }
 
-// createInvite opens an invite for 72 hours. Only the creating phone can see and answer its request.
+// createInvite opens an invite for 72 hours (R11.2b). Only the creating phone can see and answer its request.
 func (s *Server) createInvite(w http.ResponseWriter, r *http.Request) error {
 	key, err := s.authenticate(r)
 	if err != nil {
@@ -141,7 +146,8 @@ func (s *Server) createInvite(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// requestInvite: the joiner sends the encrypted join request. Works once.
+// requestInvite: the joiner sends their encrypted join request (name and role, R11.2d). An invite takes one
+// request only (R11.2b: it works once).
 func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
 	tokenHash, err := s.joinerToken(r)
 	if err != nil {
@@ -172,7 +178,8 @@ func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// inviteResponse: the joiner waits. 202 while waiting, 200 with the encrypted approval (once), 410 if declined.
+// inviteResponse: the joiner waits for the inviter. 202 while waiting; 200 with the encrypted approval,
+// once, after which the invite is deleted (R11.9c); 410 if it was declined, cancelled or has expired.
 func (s *Server) inviteResponse(w http.ResponseWriter, r *http.Request) error {
 	tokenHash, err := s.joinerToken(r)
 	if err != nil {
@@ -208,7 +215,8 @@ func (s *Server) inviteResponse(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// inviteStatus: the inviter checks whether someone has asked to join, and reads their encrypted request.
+// inviteStatus: the inviter checks whether someone has asked to join, and reads their encrypted request,
+// to show the join request and the matching code (R11.2d).
 func (s *Server) inviteStatus(w http.ResponseWriter, r *http.Request) error {
 	key, tokenHash, err := s.inviterCall(r)
 	if err != nil {
@@ -231,7 +239,8 @@ func (s *Server) inviteStatus(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// approveInvite stores the encrypted welcome (group secret, roster, server address) for the joiner.
+// approveInvite stores the encrypted approval for the joiner: the group secret, the roster and the
+// server's address (R11.2d, R11.6b, R11.11d). Nothing is shared with the joiner before this.
 func (s *Server) approveInvite(w http.ResponseWriter, r *http.Request) error {
 	key, tokenHash, err := s.inviterCall(r)
 	if err != nil {
@@ -262,7 +271,8 @@ func (s *Server) approveInvite(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// endInvite declines (R11.2d: a declined request ends the invite) or cancels (R11.2b).
+// endInvite declines a request (R11.2d: a declined request ends the invite) or cancels the invite
+// (R11.2b). Either way it is deleted at once (R11.9c), and the joiner then gets 410.
 func (s *Server) endInvite(w http.ResponseWriter, r *http.Request) error {
 	key, tokenHash, err := s.inviterCall(r)
 	if err != nil {
@@ -281,8 +291,3 @@ func (s *Server) endInvite(w http.ResponseWriter, r *http.Request) error {
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
-
-func (s *Server) declineInvite(w http.ResponseWriter, r *http.Request) error {
-	return s.endInvite(w, r)
-}
-func (s *Server) cancelInvite(w http.ResponseWriter, r *http.Request) error { return s.endInvite(w, r) }

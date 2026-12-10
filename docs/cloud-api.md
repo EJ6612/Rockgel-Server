@@ -60,7 +60,8 @@ it.
 | Sync message size | 4 MiB | `413 Content Too Large` |
 | Join request or approval size | 64 KiB | `413 Content Too Large` |
 | Backups kept per key | 5 newest | Older ones are deleted on upload |
-| Messages per fetch | 100 | `more: true` in the answer |
+| Messages per fetch | 100, and about 1 MiB (always at least one message) | `more: true` in the answer |
+| Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a backup | The connection is closed |
 
 ## Data kept, and for how long (R11.9)
 
@@ -194,7 +195,8 @@ Sequence numbers start at 1 and increase by one per message in each mailbox.
 ### `GET /v1/mailboxes/{mailbox}/messages?after=<seq>&limit=<n>`: fetch (owner, writer, reader)
 
 Messages with a sequence number above `after` (default 0), oldest first, at most `limit` (default and
-maximum 100):
+maximum 100) and about 1 MiB in all. A page always holds at least one message, however big. `more` is
+`true` when further messages are waiting; fetch again with `after` set to the last `seq` received:
 
 ```json
 { "messages": [ { "seq": 41, "body": "<base64url>" } ], "more": false }

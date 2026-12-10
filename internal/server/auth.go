@@ -11,14 +11,16 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// Access key kinds (R11.8b). A backup key comes from the recovery code (R11.7f); a sync key from a secret
+// that never leaves the phone. A key is one kind or the other, never both.
 const (
 	kindBackup = "backup"
 	kindSync   = "sync"
 )
 
 // authenticate counts the request against its key's rate limit, then returns SHA-256 of the key.
-// A missing or malformed key gives 401 (R11.8d); whether the key is known is checked later, inside
-// the request's transaction.
+// A missing or malformed key gives 401 (R11.8d), and the 61st request in a minute gives 429 (Table 4.7).
+// Whether the key is known is checked later, inside the request's transaction.
 func (s *Server) authenticate(r *http.Request) ([]byte, error) {
 	text, ok := bearerText(r)
 	if !ok {
@@ -34,7 +36,8 @@ func (s *Server) authenticate(r *http.Request) ([]byte, error) {
 	return sum256(key), nil
 }
 
-// today is the current day in UTC. The server records only the day a key or mailbox was last used.
+// today is the current day in UTC. The server records only the day a key or mailbox was last used, which
+// is all the 12-month rule needs (R11.9d) and says little about when phones are in use.
 func (s *Server) today() time.Time {
 	y, m, d := s.now().UTC().Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
@@ -50,7 +53,8 @@ func keyKind(ctx context.Context, tx pgx.Tx, keyHash []byte) (string, error) {
 	return kind, err
 }
 
-// requireKey checks that keyHash is a known key of kind: unknown gives 401, the other kind 403.
+// requireKey checks that keyHash is a known key of kind, and marks it used today (R11.9d). Unknown gives
+// 401; the other kind gives 403.
 func (s *Server) requireKey(ctx context.Context, tx pgx.Tx, keyHash []byte, kind string) error {
 	got, err := keyKind(ctx, tx, keyHash)
 	switch {
@@ -69,7 +73,8 @@ func (s *Server) requireKey(ctx context.Context, tx pgx.Tx, keyHash []byte, kind
 	return err
 }
 
-// registerKey records keyHash as a key of kind if new. A key of the other kind gives 403.
+// registerKey records keyHash as a key of kind if it is new (R11.7f: no accounts, so a key exists once it
+// is first used). A key of the other kind gives 403.
 func (s *Server) registerKey(ctx context.Context, tx pgx.Tx, keyHash []byte, kind string) error {
 	if _, err := exec(ctx, tx,
 		"INSERT INTO access_keys (key_hash, kind, last_used_on) VALUES ($1, $2, $3) ON CONFLICT (key_hash) DO NOTHING",

@@ -30,7 +30,7 @@ func (l *RateLimiter) check(credential string) error {
 	defer l.mu.Unlock()
 	if m != l.minute { // a new minute: forget every counter from the last one
 		l.minute = m
-		clear(l.counts)
+		l.counts = map[string]int{} // a new map, so memory from a busy minute is given back
 	}
 	l.counts[credential]++
 	if l.counts[credential] > l.limit {

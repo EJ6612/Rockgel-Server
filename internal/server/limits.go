@@ -12,12 +12,13 @@ const (
 	Version    = "0.2.9"
 
 	MaxBackupBytes      = 32 << 20 // R11.8d: refuse backups over 32 MiB
-	MaxMessageBytes     = 4 << 20  // one sync message
-	MaxInviteBlobBytes  = 64 << 10 // an encrypted join request or approval
+	MaxMessageBytes     = 4 << 20  // R11.8d: one sync message
+	MaxInviteBlobBytes  = 64 << 10 // R11.8d: an encrypted join request or approval
 	maxJSONBytes        = 16 << 10 // small JSON request bodies
 	BackupsKept         = 5        // R11.9a
-	RequestsPerMinute   = 60       // R11.8d, per access key (one per phone)
-	MaxMessagesPerFetch = 100
+	RequestsPerMinute   = 60       // R11.8d, per access key (one per phone) or invite token
+	MaxMessagesPerFetch = 100      // one page of a fetch (docs/cloud-api.md)
+	maxFetchBytes       = 1 << 20  // and about 1 MiB of messages a page, but always at least one
 
 	InviteTTL  = 72 * time.Hour      // R11.2b, R11.9c
 	MessageTTL = 30 * 24 * time.Hour // R11.9b
