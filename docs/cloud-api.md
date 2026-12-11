@@ -61,6 +61,7 @@ it.
 | Join request or approval size | 64 KiB | `413 Content Too Large` |
 | Backups kept per key | 3 newest | Older ones are deleted on upload |
 | Messages per fetch | 100, and about 1 MiB (always at least one message) | `more: true` in the answer |
+| Data stored on the whole server | Set by whoever runs it (`ROCKGEL_MAX_STORAGE_MB`), so the disk never fills | `507 Insufficient Storage` on uploads, sends and invite requests or approvals; reading and deleting still work |
 | Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a backup | The connection is closed |
 
 ## Data kept, and for how long (R11.9)
@@ -115,6 +116,7 @@ first upload.
 | `401` | No key, or a malformed one |
 | `403` | The key is a sync key |
 | `413` | Over 32 MiB |
+| `507` | The server is full (see Limits); try again later |
 
 ### `GET /v1/backups`: list
 

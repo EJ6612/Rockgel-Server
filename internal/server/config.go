@@ -17,6 +17,9 @@ type Config struct {
 	DBPoolSize int
 	// Backups uploaded or downloaded at the same time; more wait their turn.
 	MaxBackupTransfers int
+	// The most data (backups, messages, invites) to store, in MB; past it, new data gets 507. Set it
+	// well below the free disk space (storage.go). 0 means no cap.
+	MaxStorageMB int
 	// AGPL-3.0 section 13: users of the server over a network must be offered its source.
 	// If you run a modified copy for other people, point this at your modified source.
 	SourceURL string
@@ -31,6 +34,7 @@ func ConfigFromEnv() Config {
 		Addr:               env("ROCKGEL_ADDR", ":8080"),
 		DBPoolSize:         envInt("ROCKGEL_DB_POOL_SIZE", 10, 2, 50),
 		MaxBackupTransfers: envInt("ROCKGEL_MAX_BACKUP_TRANSFERS", 4, 1, 32),
+		MaxStorageMB:       envInt("ROCKGEL_MAX_STORAGE_MB", 0, 0, 100_000_000),
 		SourceURL:          env("ROCKGEL_SOURCE_URL", "https://github.com/ej6612/rockgel-server"),
 	}
 }

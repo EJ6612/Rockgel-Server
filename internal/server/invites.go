@@ -153,6 +153,9 @@ func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxInviteBlobBytes)); err != nil {
+		return err
+	}
 	body, err := readBody(w, r, MaxInviteBlobBytes)
 	if err != nil {
 		return err
@@ -244,6 +247,9 @@ func (s *Server) inviteStatus(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) approveInvite(w http.ResponseWriter, r *http.Request) error {
 	key, tokenHash, err := s.inviterCall(r)
 	if err != nil {
+		return err
+	}
+	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxInviteBlobBytes)); err != nil {
 		return err
 	}
 	body, err := readBody(w, r, MaxInviteBlobBytes)

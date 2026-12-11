@@ -30,6 +30,7 @@ type Server struct {
 	now       func() time.Time
 	limiter   *RateLimiter
 	transfers chan struct{} // one slot per backup allowed to move at once (Config.MaxBackupTransfers)
+	storage   storageGauge  // the cap on stored data (storage.go)
 	sourceURL string
 	log       *slog.Logger
 }
@@ -44,6 +45,7 @@ func New(pool *pgxpool.Pool, cfg Config, now func() time.Time, limiter *RateLimi
 		now:       now,
 		limiter:   limiter,
 		transfers: make(chan struct{}, max(cfg.MaxBackupTransfers, 1)),
+		storage:   storageGauge{limit: int64(cfg.MaxStorageMB) << 20},
 		sourceURL: cfg.SourceURL,
 		log:       log,
 	}

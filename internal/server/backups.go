@@ -72,6 +72,9 @@ func (s *Server) uploadBackup(w http.ResponseWriter, r *http.Request) error {
 	if r.ContentLength > MaxBackupBytes { // refuse at once, without waiting for a transfer slot
 		return errTooLarge()
 	}
+	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxBackupBytes)); err != nil {
+		return err
+	}
 	release, err := s.acquireTransfer(w, r)
 	if err != nil {
 		return err
