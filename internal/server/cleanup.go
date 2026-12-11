@@ -80,7 +80,12 @@ func Cleanup(ctx context.Context, pool *pgxpool.Pool, now time.Time) (CleanupRep
 			return err
 		}
 		rep.Keys += devices
-		run(&rep.Keys, "DELETE FROM access_keys WHERE last_used_on < $1", idleCutoff)
+		// Viewer keys unused for 6 months. An inbox send key is used only when a new group secret is sent,
+		// which may not happen for months: it stays while its inbox does, and goes with it (forgetOrphanKeys).
+		run(&rep.Keys, `
+			DELETE FROM access_keys k WHERE k.last_used_on < $1
+			  AND NOT EXISTS (SELECT 1 FROM mailbox_grants g WHERE g.key_hash = k.key_hash AND g.role = 'sender')`,
+			idleCutoff)
 		// R11.9d: mailboxes not used for 6 months.
 		run(&rep.Mailboxes, "DELETE FROM mailboxes WHERE last_used_on < $1", idleCutoff)
 		if err != nil {
@@ -88,6 +93,15 @@ func Cleanup(ctx context.Context, pool *pgxpool.Pool, now time.Time) (CleanupRep
 		}
 		orphans, err := forgetOrphanKeys(ctx, tx)
 		rep.Keys += orphans
+		if err != nil {
+			return err
+		}
+		// Readers deleted above (with their keys) may have been all that kept some messages.
+		var pruned int64
+		pruned, err = exec(ctx, tx, `
+			DELETE FROM messages m
+			WHERE m.seq <= (SELECT min(acked_seq) FROM mailbox_readers r WHERE r.mailbox_id = m.mailbox_id)`)
+		rep.Messages += pruned
 		return err
 	})
 	return rep, err
