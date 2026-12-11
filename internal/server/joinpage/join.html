@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Join a wedding in Rockgel</title>
+<style>{{.Style}}</style>
+</head>
+<body>
+<h1>You're invited to join a wedding in Rockgel</h1>
+
+<div id="ok" hidden>
+<p>If Rockgel is on this phone, open the invite in it:</p>
+<a id="open" class="button" href="#">Open in Rockgel</a>
+<button id="copy" class="button secondary" type="button">Copy invite link</button>
+<p class="note">If the button doesn't open Rockgel, copy the link, open Rockgel, choose "Join a wedding" and
+paste it.</p>
+</div>
+
+<div id="bad" hidden>
+<p>This invite link is incomplete. Ask the person who invited you to send it again, and open the whole
+link.</p>
+</div>
+
+<noscript>
+<p>Open Rockgel, choose "Join a wedding", and paste this page's whole address, including everything after
+the "#".</p>
+</noscript>
+
+<h2>Don't have Rockgel yet?</h2>
+<p>Install it, choose "Join a wedding" during setup, then come back to this link.</p>
+<ul>
+<li>Android: <a href="{{.AndroidURL}}">download the latest release</a></li>
+<li>iPhone: <a href="{{.IOSURL}}">Rockgel for iPhone</a></li>
+</ul>
+
+<p class="note">The invite's secret stays on your phone: this server never sees it. Joining needs the person
+who invited you to approve, after you both check the same 6-digit code.</p>
+
+<footer>Rockgel server. <a href="{{.SourceURL}}">Source code</a>.</footer>
+<script>{{.Script}}</script>
+</body>
+</html>

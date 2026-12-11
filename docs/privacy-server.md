@@ -4,8 +4,8 @@
 This is the server section of Rockgel's privacy policy (SRS R11.10c). It applies to the Rockgel server and to
 any copy run from this repository without changes.
 
-The server is only used if you turn on online sync or cloud backup. Both are off until you choose to turn
-them on.
+The server is only used if you create or join a group that syncs online ("Server-first"), or turn on cloud
+backup. Both are off until you choose to turn them on.
 
 Online sync stops by itself at the end of the 15th day after your wedding date. The partners and the Day-of Coordinator get
 reminders before it does, and a partner can keep it on for 30 more days. When it stops, your group's phones
@@ -33,6 +33,14 @@ addresses, phone numbers or passwords. It can't add anyone to your wedding.
 Like any server you connect to, it can see your phone's IP address while connected, how big each message or
 backup is, and when it was sent. It doesn't write IP addresses or request contents to any log, and its web
 server keeps no access log.
+
+Opening an invite link in a browser loads a page from the group's server (`/join`), so that server sees the
+visitor's IP address, as above, and doesn't log it (SRS R11.10c). The invite's secret is the part of the link
+after the "#", which browsers never send to a server, so the server never sees it. The page loads nothing
+from any other site and sends nothing back.
+
+A group whose sync method is **Wi-Fi only** never contacts the server for sync at all: its phones sync with
+each other directly over the same Wi-Fi network (SRS R12).
 
 ## No third parties
 

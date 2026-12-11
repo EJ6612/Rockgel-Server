@@ -216,7 +216,7 @@ error tracking, CDN or push service (T-R11b step 18). List the full set with `go
 | Path | What |
 |---|---|
 | `cmd/rockgel-server/` | The program: `serve`, `migrate`, `cleanup` |
-| `internal/server/` | The API: backups, mailboxes, invites, info |
+| `internal/server/` | The API: backups, mailboxes, invites, info; and the invite page (`/join`, `joinpage/`) |
 | `internal/server/cleanup.go` | Deleting data past its limits (R11.9) |
 | `internal/server/migrations/` | Database schema |
 | `internal/server/api_test.go` | Tests, including each row of SRS Table 4.7 |

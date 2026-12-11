@@ -32,6 +32,7 @@ type Server struct {
 	transfers chan struct{} // one slot per backup allowed to move at once (Config.MaxBackupTransfers)
 	storage   storageGauge  // the cap on stored data (storage.go)
 	sourceURL string
+	joinPage  joinPage // the invite page (joinpage.go)
 	log       *slog.Logger
 }
 
@@ -47,13 +48,14 @@ func New(pool *pgxpool.Pool, cfg Config, now func() time.Time, limiter *RateLimi
 		transfers: make(chan struct{}, max(cfg.MaxBackupTransfers, 1)),
 		storage:   storageGauge{limit: int64(cfg.MaxStorageMB) << 20},
 		sourceURL: cfg.SourceURL,
+		joinPage:  newJoinPage(cfg.SourceURL),
 		log:       log,
 	}
 }
 
 type handler func(w http.ResponseWriter, r *http.Request) error
 
-// Handler routes every request of the API (docs/cloud-api.md; SRS R11.8a). Backups use backup keys;
+// Handler routes every request of the API (docs/cloud-api.md; SRS R11.8a) and the invite page (R11.8f). Backups use backup keys;
 // mailboxes and invites use sync keys (R11.8b).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -61,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 
 	route("GET /{$}", s.root)
 	route("GET /v1/info", s.info)
+	route("GET /join", s.join) // the page invite links open in a browser (R11.8f)
 
 	route("POST /v1/backups", s.uploadBackup)
 	route("GET /v1/backups", s.listBackups)

@@ -17,8 +17,8 @@ no accounts, and it never sees names, planning data, recovery codes, group secre
 
 ## Access keys
 
-Every request except `GET /v1/info` and the two calls of someone joining (see [Invites](#invites)) carries
-an access key:
+Every request except `GET /v1/info`, the invite page `GET /join`, and the two calls of someone joining (see
+[Invites](#invites)) carries an access key:
 
 ```
 Authorization: Bearer <32-byte key, base64url>
@@ -98,6 +98,32 @@ answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` 
   "source": "https://github.com/ej6612/rockgel-server"
 }
 ```
+
+## Invite page
+
+### `GET /join`
+
+No key. The page an invite link opens in a browser (R11.2c, R11.8f). An invite link is
+`https://<server>/join#v1.<S>` ([sync-protocol.md](sync-protocol.md#the-invite)); browsers never send the part
+after the `#` to a server, so the server never sees the invite's secret `S` (R11.6d). The server answers
+every request for `/join` with the same static HTML page, whose own script reads `S` in the browser and
+offers:
+
+- **Open in Rockgel**: a `rockgel://join/v1?server=<this server's address>&s=<S>` link, which opens the
+  invite in the app if it is installed;
+- **Copy invite link**, to paste into "Join a wedding" in the app;
+- where to get the Android and iPhone apps, for someone who doesn't have Rockgel yet.
+
+A link with no `#v1.` part, or a malformed one, shows a message asking for the whole link again.
+
+The page loads nothing from any host and can't send anything: its `Content-Security-Policy` is
+`default-src 'none'`, with only its own inline script and style allowed by hash, and `connect-src`,
+`form-action`, `base-uri` and `frame-ancestors` all `'none'`. It also sends `Referrer-Policy: no-referrer`
+and `X-Robots-Tag: noindex`. No universal links (Apple) or App Links (Google) are used, so the server serves
+no `apple-app-site-association` or `assetlinks.json` file, and neither company checks the address.
+
+Like any request, opening the page shows the server the visitor's IP address, which it doesn't log (R11.9e,
+R11.10c).
 
 ---
 
