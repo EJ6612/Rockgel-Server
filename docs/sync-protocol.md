@@ -100,7 +100,8 @@ The keyring ([cloud-api.md](cloud-api.md#the-keyring)) holds everything a new de
 ```json
 {
   "version": 1,
-  "identity": { "signingPrivate": "<PKCS#8>", "agreementPrivate": "<PKCS#8>" },
+  "identity": { "signingPrivate": "<PKCS#8>", "agreementPrivate": "<PKCS#8>",
+                "signingPub": "<X.509>", "agreementPub": "<X.509>" },
   "inboxSecret": "<32 bytes>",
   "backupKey": "<32 bytes>",
   "teams": [ {
@@ -112,7 +113,8 @@ The keyring ([cloud-api.md](cloud-api.md#the-keyring)) holds everything a new de
 ```
 
 - `identity`: the member's **identity keys**, an ECDSA P-256 signing key pair and an ECDH P-256 agreement key
-  pair, made when the account is created. Their public halves are in the roster.
+  pair, made when the account is created. Their public halves are in the roster, and in the keyring too, so a
+  new device can make its certificate and recognise its member in the roster without deriving them.
 - `inboxSecret`: sets the member's personal inbox ([Keys](#keys)).
 - `backupKey`: encrypts the account's cloud backups (R11.7h).
 - `teams`: one entry per team the account is in. The apps are in at most one team at a time; the list leaves
@@ -134,6 +136,11 @@ cert    = JSON { "member": <memberId>, "device": <deviceId>, "signingPub": <devi
 certSig = ECDSA(identity signing key, "rockgel/device-cert/v1" || cert bytes)
 ```
 
+`member`, `device` and `signingPub` are base64url, as everywhere; `issued` is Unix time in milliseconds. The
+roster carries `cert` as the base64url of the exact bytes that were signed, never re-encoded, so every phone
+checks the signature over the same bytes. A certificate is valid for a roster entry only if its `member` and
+`device` match the entry and the device, and its `signingPub` matches the device's.
+
 The roster lists each member's devices with their certificates. A member with one device and no account (a
 viewer, or anyone in a Wi-Fi-only group) has a single device whose id is the member id and whose signing key is
 the identity signing key, with no certificate.
@@ -146,10 +153,13 @@ the identity signing key, with no certificate.
    group mailbox. Its account's grants already let it use the group mailbox, the vendor mailboxes and the
    member's inbox.
 3. It registers a reader id on each, and syncs.
-4. The plan comes in a `snapshot` sent to the member's inbox by the first of these to sync after the
-   `device-add`: another device of the same member; otherwise the partner with the lowest member id who isn't
-   this member; otherwise the coordinator. Until then, if the account has a cloud backup (R11.7), the device
-   can restore the newest one and sync from there.
+4. The plan comes in a `snapshot` sent to the member's inbox by one device, chosen the same way on every
+   phone: the member's own other device with the lowest device id; if it has none, the lowest-id device of
+   the partner with the lowest member id who isn't this member; otherwise the coordinator's lowest-id device.
+   Only that device sends it, when it applies the `device-add`. Until then, if the account has a cloud backup
+   (R11.7), the device can restore the newest one and sync from there. A new device that has only the keyring
+   (no roster yet) accepts the first `snapshot` in its inbox that is signed by a device the snapshot's own
+   roster certifies, and checks everything after it against that roster.
 
 A `device-add` is accepted only from the group mailbox, never over Wi-Fi: only there has the server checked
 that the device is signed into the account ([Signing out a device](#signing-out-a-device)).
@@ -162,8 +172,9 @@ server deletes its key and readers at once, so it can no longer reach any mailbo
 1. Another device of the same member, if there is one, sends a `roster` change `device-remove`.
 2. At every sync, each partner's device compares the roster with the group mailbox's member list
    ([cloud-api.md](cloud-api.md#get-v2mailboxesmailboxmembers-who-may-use-a-mailbox)). A device in the roster
-   that the server no longer lists is gone: the partner's device with the lowest member id sends
-   `device-remove` for it, if nobody has.
+   that the server no longer lists is gone. One device acts for the partners: of the partners, the one with
+   the lowest member id, and of that partner's devices the server still lists, the one with the lowest id. It
+   sends `device-remove` for each gone device, if nobody has.
 3. The signed-out device still holds `G`, so that partner's device then replaces it, exactly as in [Removing a
    member](#removing-a-member-r116f), keeping every member.
 
@@ -260,9 +271,29 @@ Roster changes are `roster` messages on the group mailbox. A phone applies one o
 | Add or remove one of their own devices (`device-add`, `device-remove`, from the group mailbox only) | ✓ (own entry) | ✓ (own entry) |
 | Remove a device the server no longer lists ([Signing out a device](#signing-out-a-device)) | ✓ | |
 
-`device-add` carries `{"member", "device": {"id", "signingPub", "cert", "certSig"}}` and is signed by the new
-device, whose certificate proves the member's identity key made it. `device-remove` carries
-`{"member", "device": <device id>}`.
+A roster entry, in `snapshot`, `rekey` and the `add` and `update` roster changes:
+
+```json
+{
+  "id": "<member id>", "role": "partner", "name": "Alex",
+  "signingPub": "<X.509>", "agreementPub": "<X.509>",
+  "devices": [ { "id": "<device id>", "signingPub": "<X.509>", "cert": "<cert bytes>", "certSig": "<signature>" } ],
+  "accountId": "<account id>",
+  "deviceKeyHash": null,
+  "inboxId": "<inbox id>", "inboxSendKey": "<send key>",
+  "vendorId": null
+}
+```
+
+A viewer has `deviceKeyHash` instead of `accountId`, and one device with neither `cert` nor `certSig`. Fields
+that don't apply are left out or `null`.
+
+A `roster` change is `{"type": "roster", "action": <add|update|remove|device-add|device-remove>,
+"member": ..., "device": ...}`. A member who leaves sends `remove` for their own entry. For `add`, `update`
+and `remove`, `member` is the roster entry; for `device-add` and `device-remove` it is the member id, so that
+phones change only that member's device list.
+`device-add` carries `"device": {"id", "signingPub", "cert", "certSig"}` and is signed by the new device, whose
+certificate proves the member's identity key made it. `device-remove` carries `"device": <device id>`.
 
 Viewers and vendors can't send, so their names come only from their join requests.
 
@@ -474,9 +505,9 @@ device](#signing-out-a-device)).
    `rekey` messages with its recipient's member id. Every member who moves to the new epoch keeps the bundle
    for 30 days, so a member who missed their `rekey` while away from the server can get it over Wi-Fi from
    any other member (R13.5c, [Passing on a new group secret](#passing-on-a-new-group-secret)).
-6. It deletes the old group mailbox. The removed member's account (or viewer's device key) now has no grant
-   there: it gets `403` (or `401`) and no new changes. Invites it had open end too. Everyone else keeps their
-   own access.
+6. It deletes the old group mailbox. The removed member's devices then get `404` there (a viewer's device key,
+   left with no grant, may be forgotten and get `401`), and no new changes. Invites it had open end too.
+   Everyone else keeps their own access.
 
 A device receiving `rekey` switches to the new mailbox, using the reader id it was given, writes the new
 secret to the keyring, and resends any changes it sent in the last 30 days with stamps after the snapshot's
@@ -575,7 +606,12 @@ and finds no `rekey` in its inbox, treats it as the end of online sync, as in [W
 stops](#when-syncing-stops): it keeps the plan, stops syncing online and over Wi-Fi, and says that the team's
 data was deleted from the server. A partner can start a new team from the plan.
 
-A device that gets `403` or `401` instead has been removed, or signed out, and says so.
+A removed member's devices get the same `404`, because the old group mailbox is deleted, and they find no
+`rekey` either. A device can't tell the two apart, so it says it is no longer in the team: it was removed, or
+the team's data was deleted from the server.
+
+A device that gets `401` with an account key has been signed out (R12.4e), and says so. A viewer's device that
+gets `401`, or any device that gets `403` with no `rekey` waiting, has been removed.
 
 ## Wi-Fi sync (R13)
 
