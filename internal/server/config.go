@@ -32,7 +32,8 @@ type Config struct {
 	ClientIPHeader string
 	// The proof-of-work difficulty for creating an account, in leading zero bits (docs/cloud-api.md).
 	PowBits int
-	// Limits by IP address and username (docs/cloud-api.md, Limits). 0 means the default.
+	// Limits by IP address and username (docs/cloud-api.md, Limits), from ROCKGEL_ACCOUNTS_PER_IP_HOUR,
+	// ROCKGEL_SIGN_INS_PER_IP_MINUTE and ROCKGEL_FAILED_SIGN_INS_PER_HOUR. 0 means the default.
 	AccountsPerIPHour    int
 	SignInsPerIPMinute   int
 	FailedSignInsPerHour int
@@ -76,19 +77,22 @@ func ParseAppLinks(text string) []AppLink {
 // ConfigFromEnv reads the ROCKGEL_* environment variables.
 func ConfigFromEnv() Config {
 	return Config{
-		DatabaseURL:        env("ROCKGEL_DATABASE_URL", "postgres://localhost:5432/rockgel?sslmode=disable"),
-		DatabaseUser:       env("ROCKGEL_DATABASE_USER", "rockgel"),
-		DatabasePassword:   env("ROCKGEL_DATABASE_PASSWORD", ""),
-		Addr:               env("ROCKGEL_ADDR", ":8080"),
-		DBPoolSize:         envInt("ROCKGEL_DB_POOL_SIZE", 10, 2, 50),
-		MaxBackupTransfers: envInt("ROCKGEL_MAX_BACKUP_TRANSFERS", 4, 1, 32),
-		MaxStorageMB:       envInt("ROCKGEL_MAX_STORAGE_MB", 0, 0, 100_000_000),
-		SourceURL:          env("ROCKGEL_SOURCE_URL", "https://github.com/ej6612/rockgel-server"),
-		ClientIPHeader:     env("ROCKGEL_CLIENT_IP_HEADER", ""),
-		PowBits:            envInt("ROCKGEL_POW_BITS", DefaultPowBits, 8, 30),
-		PrivacyFile:        env("ROCKGEL_PRIVACY_FILE", ""),
-		TermsFile:          env("ROCKGEL_TERMS_FILE", ""),
-		AppLinks:           ParseAppLinks(os.Getenv("ROCKGEL_APP_LINKS")),
+		DatabaseURL:          env("ROCKGEL_DATABASE_URL", "postgres://localhost:5432/rockgel?sslmode=disable"),
+		DatabaseUser:         env("ROCKGEL_DATABASE_USER", "rockgel"),
+		DatabasePassword:     env("ROCKGEL_DATABASE_PASSWORD", ""),
+		Addr:                 env("ROCKGEL_ADDR", ":8080"),
+		DBPoolSize:           envInt("ROCKGEL_DB_POOL_SIZE", 10, 2, 50),
+		MaxBackupTransfers:   envInt("ROCKGEL_MAX_BACKUP_TRANSFERS", 4, 1, 32),
+		MaxStorageMB:         envInt("ROCKGEL_MAX_STORAGE_MB", 0, 0, 100_000_000),
+		SourceURL:            env("ROCKGEL_SOURCE_URL", "https://github.com/ej6612/rockgel-server"),
+		ClientIPHeader:       env("ROCKGEL_CLIENT_IP_HEADER", ""),
+		PowBits:              envInt("ROCKGEL_POW_BITS", DefaultPowBits, 8, 30),
+		AccountsPerIPHour:    envInt("ROCKGEL_ACCOUNTS_PER_IP_HOUR", AccountsPerIPHour, 1, 1_000_000),
+		SignInsPerIPMinute:   envInt("ROCKGEL_SIGN_INS_PER_IP_MINUTE", SignInsPerIPMinute, 1, 1_000_000),
+		FailedSignInsPerHour: envInt("ROCKGEL_FAILED_SIGN_INS_PER_HOUR", FailedSignInsPerHour, 1, 1_000_000),
+		PrivacyFile:          env("ROCKGEL_PRIVACY_FILE", ""),
+		TermsFile:            env("ROCKGEL_TERMS_FILE", ""),
+		AppLinks:             ParseAppLinks(os.Getenv("ROCKGEL_APP_LINKS")),
 	}
 }
 

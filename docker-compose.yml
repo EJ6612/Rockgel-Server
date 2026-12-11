@@ -56,6 +56,10 @@ services:
       ROCKGEL_MAX_STORAGE_MB: ${ROCKGEL_MAX_STORAGE_MB:-25000}
       # Caddy passes the connecting address in this header (deploy/Caddyfile), for the sign-in history.
       ROCKGEL_CLIENT_IP_HEADER: X-Real-IP
+      # Limits on new accounts and sign-ins; empty means the defaults. See .env.example.
+      ROCKGEL_ACCOUNTS_PER_IP_HOUR: ${ROCKGEL_ACCOUNTS_PER_IP_HOUR:-}
+      ROCKGEL_SIGN_INS_PER_IP_MINUTE: ${ROCKGEL_SIGN_INS_PER_IP_MINUTE:-}
+      ROCKGEL_FAILED_SIGN_INS_PER_HOUR: ${ROCKGEL_FAILED_SIGN_INS_PER_HOUR:-}
       # Where to get the app, on the invite page and the web portal, and your own policy and terms if you
       # changed them (mount the files into the container). See .env.example.
       ROCKGEL_APP_LINKS: ${ROCKGEL_APP_LINKS:-}
