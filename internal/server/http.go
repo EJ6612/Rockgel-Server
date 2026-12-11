@@ -33,13 +33,31 @@ type Server struct {
 	storage   storageGauge  // the cap on stored data (storage.go)
 	sourceURL string
 	joinPage  joinPage // the invite page (joinpage.go)
+	portal    *portal  // the web portal (portal.go)
 	log       *slog.Logger
+
+	// Accounts (accounts.go).
+	ipHeader   string
+	powBits    int
+	challenges challenges
+	ipAccounts *RateLimiter // new accounts per IP address an hour
+	ipSignIns  *RateLimiter // sign-in attempts and challenges per IP address a minute
+	userFails  *RateLimiter // failed sign-ins per username an hour
 }
 
 // New makes a Server. now is the clock (tests pass their own); limiter may be nil for the default.
 func New(pool *pgxpool.Pool, cfg Config, now func() time.Time, limiter *RateLimiter, log *slog.Logger) *Server {
 	if limiter == nil {
 		limiter = NewRateLimiter(RequestsPerMinute, now)
+	}
+	or := func(v, fallback int) int {
+		if v > 0 {
+			return v
+		}
+		return fallback
+	}
+	if len(cfg.AppLinks) == 0 {
+		cfg.AppLinks = DefaultAppLinks
 	}
 	return &Server{
 		pool:      pool,
@@ -48,47 +66,77 @@ func New(pool *pgxpool.Pool, cfg Config, now func() time.Time, limiter *RateLimi
 		transfers: make(chan struct{}, max(cfg.MaxBackupTransfers, 1)),
 		storage:   storageGauge{limit: int64(cfg.MaxStorageMB) << 20},
 		sourceURL: cfg.SourceURL,
-		joinPage:  newJoinPage(cfg.SourceURL),
+		joinPage:  newJoinPage(cfg.SourceURL, cfg.AppLinks),
+		portal:    newPortal(cfg, log),
 		log:       log,
+
+		ipHeader:   cfg.ClientIPHeader,
+		powBits:    or(cfg.PowBits, DefaultPowBits),
+		ipAccounts: newLimiter(or(cfg.AccountsPerIPHour, AccountsPerIPHour), time.Hour, now, "too many new accounts from this address; try again later"),
+		ipSignIns:  newLimiter(or(cfg.SignInsPerIPMinute, SignInsPerIPMinute), time.Minute, now, "too many sign-ins from this address; try again in a minute"),
+		userFails:  newLimiter(or(cfg.FailedSignInsPerHour, FailedSignInsPerHour), time.Hour, now, "too many failed sign-ins for this username; try again later"),
 	}
 }
 
 type handler func(w http.ResponseWriter, r *http.Request) error
 
-// Handler routes every request of the API (docs/cloud-api.md; SRS R11.8a) and the invite page (R11.8f). Backups use backup keys;
-// mailboxes and invites use sync keys (R11.8b).
+// Handler routes every request of the API (docs/cloud-api.md; SRS R11.8a, R12), the invite page (R11.8f)
+// and the web portal (R12.8).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	route := func(pattern string, h handler) { mux.Handle(pattern, s.wrap(h)) }
 
 	route("GET /{$}", s.root)
-	route("GET /v1/info", s.info)
+	route("GET /v2/info", s.info)
 	route("GET /join", s.join) // the page invite links open in a browser (R11.8f)
 
-	route("POST /v1/backups", s.uploadBackup)
-	route("GET /v1/backups", s.listBackups)
-	route("GET /v1/backups/{id}", s.downloadBackup)
-	route("DELETE /v1/backups/{id}", s.deleteBackup)
-	route("DELETE /v1/backups", s.deleteAllBackups)
+	route("GET /v2/accounts/challenge", s.challenge)
+	route("POST /v2/accounts", s.createAccount)
+	route("POST /v2/sessions", s.signIn)
+	route("GET /v2/sessions/{approval}", s.waitForApproval)
+	route("DELETE /v2/sessions/self", s.signOutSelf)
 
-	route("PUT /v1/mailboxes/{mailbox}", s.createMailbox)
-	route("DELETE /v1/mailboxes/{mailbox}", s.deleteMailbox)
-	route("PUT /v1/mailboxes/{mailbox}/grants/{keyHash}", s.grant)
-	route("DELETE /v1/mailboxes/{mailbox}/grants/{keyHash}", s.revoke)
-	route("PUT /v1/mailboxes/{mailbox}/readers/{reader}", s.addReader)
-	route("DELETE /v1/mailboxes/{mailbox}/readers/{reader}", s.removeReader)
-	route("POST /v1/mailboxes/{mailbox}/messages", s.sendMessage)
-	route("GET /v1/mailboxes/{mailbox}/messages", s.fetchMessages)
-	route("POST /v1/mailboxes/{mailbox}/ack", s.ack)
+	route("GET /v2/account", s.getAccount)
+	route("DELETE /v2/account", s.deleteAccountCall)
+	route("GET /v2/account/keyring", s.getKeyring)
+	route("PUT /v2/account/keyring", s.putKeyring)
+	route("PUT /v2/account/password", s.putPassword)
+	route("PUT /v2/account/recovery", s.putRecovery)
+	route("PUT /v2/account/settings", s.putSettings)
+	route("PUT /v2/account/devices/self", s.renameSelf)
+	route("DELETE /v2/account/devices/{id}", s.signOutDevice)
+	route("GET /v2/account/approvals", s.listApprovals)
+	route("POST /v2/account/approvals/{id}", s.answerApproval)
 
-	route("POST /v1/invites", s.createInvite)
-	route("POST /v1/invites/{token}/request", s.requestInvite)
-	route("GET /v1/invites/{token}/response", s.inviteResponse)
-	route("DELETE /v1/invites/{token}/response", s.confirmResponse)
-	route("GET /v1/invites/{token}", s.inviteStatus)
-	route("POST /v1/invites/{token}/approve", s.approveInvite)
-	route("POST /v1/invites/{token}/decline", s.endInvite)
-	route("DELETE /v1/invites/{token}", s.endInvite)
+	route("POST /v2/backups", s.uploadBackup)
+	route("GET /v2/backups", s.listBackups)
+	route("GET /v2/backups/{id}", s.downloadBackup)
+	route("DELETE /v2/backups/{id}", s.deleteBackup)
+	route("DELETE /v2/backups", s.deleteAllBackups)
+
+	route("PUT /v2/mailboxes/{mailbox}", s.createMailbox)
+	route("DELETE /v2/mailboxes/{mailbox}", s.deleteMailbox)
+	route("GET /v2/mailboxes/{mailbox}/members", s.members)
+	route("PUT /v2/mailboxes/{mailbox}/grants/accounts/{accountId}", s.grant)
+	route("DELETE /v2/mailboxes/{mailbox}/grants/accounts/{accountId}", s.revoke)
+	route("PUT /v2/mailboxes/{mailbox}/grants/keys/{keyHash}", s.grant)
+	route("DELETE /v2/mailboxes/{mailbox}/grants/keys/{keyHash}", s.revoke)
+	route("PUT /v2/mailboxes/{mailbox}/readers/{reader}", s.addReader)
+	route("DELETE /v2/mailboxes/{mailbox}/readers/{reader}", s.removeReader)
+	route("POST /v2/mailboxes/{mailbox}/messages", s.sendMessage)
+	route("GET /v2/mailboxes/{mailbox}/messages", s.fetchMessages)
+	route("POST /v2/mailboxes/{mailbox}/ack", s.ack)
+
+	route("POST /v2/invites", s.createInvite)
+	route("POST /v2/invites/{token}/request", s.requestInvite)
+	route("GET /v2/invites/{token}/response", s.inviteResponse)
+	route("DELETE /v2/invites/{token}/response", s.confirmResponse)
+	route("GET /v2/invites/{token}", s.inviteStatus)
+	route("POST /v2/invites/{token}/approve", s.approveInvite)
+	route("POST /v2/invites/{token}/decline", s.endInvite)
+	route("DELETE /v2/invites/{token}", s.endInvite)
+
+	s.portalRoutes(route)
 
 	return s.logRequests(mux)
 }
@@ -213,7 +261,12 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, erro
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
-	body, err := readBody(w, r, maxJSONBytes)
+	return readJSONLimit(w, r, v, maxJSONBytes)
+}
+
+// readJSONLimit is readJSON for bodies up to limit bytes, such as one holding a keyring.
+func readJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
+	body, err := readBody(w, r, limit)
 	if err != nil {
 		return err
 	}

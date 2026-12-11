@@ -3,8 +3,10 @@
 package server
 
 import (
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // Config holds the settings, all from environment variables so Docker Compose can set them.
@@ -23,6 +25,52 @@ type Config struct {
 	// AGPL-3.0 section 13: users of the server over a network must be offered its source.
 	// If you run a modified copy for other people, point this at your modified source.
 	SourceURL string
+
+	// The request header holding the connecting device's IP address, set by the HTTPS proxy in front
+	// (X-Real-IP with deploy/Caddyfile). Empty means the address of the TCP connection itself. The address
+	// is used only for the sign-in history and the limits by IP address (R12.4d, R12.2c), never logged.
+	ClientIPHeader string
+	// The proof-of-work difficulty for creating an account, in leading zero bits (docs/cloud-api.md).
+	PowBits int
+	// Limits by IP address and username (docs/cloud-api.md, Limits). 0 means the default.
+	AccountsPerIPHour    int
+	SignInsPerIPMinute   int
+	FailedSignInsPerHour int
+
+	// The server's privacy policy and terms of use, as Markdown files; empty for the ones built in
+	// (docs/privacy-server.md, docs/terms-of-use.md). Whoever runs a modified server sets their own.
+	PrivacyFile string
+	TermsFile   string
+	// Where to get the app, shown on the invite page and the web portal.
+	AppLinks []AppLink
+}
+
+// AppLink is one place to get the app, such as an app store.
+type AppLink struct{ Name, URL string }
+
+// DefaultAppLinks are used until ROCKGEL_APP_LINKS names the app's store pages.
+var DefaultAppLinks = []AppLink{
+	{"Rockgel for Android (GitHub releases)", "https://github.com/EJ6612/ProjectRockgel/releases/latest"},
+	{"Rockgel for iPhone", "https://github.com/EJ6612/Project-iRockgel"},
+}
+
+// ParseAppLinks reads "Name=https://...;Name=https://..." (for example "App Store=...;Google Play=...;
+// F-Droid=..."). Entries that aren't a name and an https address are skipped; none at all gives the defaults.
+func ParseAppLinks(text string) []AppLink {
+	var links []AppLink
+	for _, part := range strings.Split(text, ";") {
+		name, addr, ok := strings.Cut(part, "=")
+		name, addr = strings.TrimSpace(name), strings.TrimSpace(addr)
+		u, err := url.Parse(addr)
+		if !ok || name == "" || err != nil || u.Scheme != "https" || u.Host == "" {
+			continue
+		}
+		links = append(links, AppLink{name, addr})
+	}
+	if len(links) == 0 {
+		return DefaultAppLinks
+	}
+	return links
 }
 
 // ConfigFromEnv reads the ROCKGEL_* environment variables.
@@ -36,6 +84,11 @@ func ConfigFromEnv() Config {
 		MaxBackupTransfers: envInt("ROCKGEL_MAX_BACKUP_TRANSFERS", 4, 1, 32),
 		MaxStorageMB:       envInt("ROCKGEL_MAX_STORAGE_MB", 0, 0, 100_000_000),
 		SourceURL:          env("ROCKGEL_SOURCE_URL", "https://github.com/ej6612/rockgel-server"),
+		ClientIPHeader:     env("ROCKGEL_CLIENT_IP_HEADER", ""),
+		PowBits:            envInt("ROCKGEL_POW_BITS", DefaultPowBits, 8, 30),
+		PrivacyFile:        env("ROCKGEL_PRIVACY_FILE", ""),
+		TermsFile:          env("ROCKGEL_TERMS_FILE", ""),
+		AppLinks:           ParseAppLinks(os.Getenv("ROCKGEL_APP_LINKS")),
 	}
 }
 

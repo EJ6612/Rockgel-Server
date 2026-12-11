@@ -1,20 +1,29 @@
 # Rockgel server
 
-The server for Project Rockgel, a wedding planning app for Android and iPhone. It does two things, both off
+The server for Project Rockgel, a wedding planning app for Android and iPhone. It does these things, all off
 until a user turns them on:
 
-- **Online sync** (SRS R11.1–R11.6): the couple's phones and the people they share the plan with exchange
+- **Online sync** (SRS R11.1–R11.6): the couple's devices and the people they share the plan with exchange
   changes through encrypted mailboxes.
-- **Cloud backup** (R11.7): encrypted backups that restore on either app with just the recovery code.
+- **Cloud backup** (R11.7): encrypted backups that restore on any device signed into the account.
+- **Accounts** (R12): partners, Day-of Coordinators and vendors who sync through the server sign in with a
+  username and password, on up to 20 devices at once. Viewers need no account.
+- **A web portal** (R12.8) at `/account`, where someone with an account sees their account, devices, sign-ins
+  and teams, and deletes their backups, their team's data or their account, at once. It also serves the
+  privacy policy (`/privacy`) and terms of use (`/terms`).
 
-It is **zero-knowledge**: it stores and passes on only data encrypted on the phones, with keys it never has.
-It has no accounts and no third-party services, and anyone can run their own copy (R11.10, R11.11).
+Plans stay **zero-knowledge**: the server stores and passes on only data encrypted on the devices, with keys it
+never has. Passwords never reach it either: devices, and the portal's page, send only keys derived from them.
+What the server does know is an account's username, its devices, its teams and roles, and a 30-day sign-in
+history with IP addresses; no email address, phone number or real name. It uses no third-party services, and
+anyone can run their own copy (R11.10, R11.11).
 
 | Document | What's in it |
 |---|---|
 | [docs/cloud-api.md](docs/cloud-api.md) | The HTTPS API, every request and response |
 | [docs/sync-protocol.md](docs/sync-protocol.md) | How the phones use it: keys, encryption, joining, removing members |
-| [docs/privacy-server.md](docs/privacy-server.md) | What the server stores and for how long |
+| [docs/privacy-server.md](docs/privacy-server.md) | What the server stores and for how long (served at `/privacy`) |
+| [docs/terms-of-use.md](docs/terms-of-use.md) | The terms of use (served at `/terms`) |
 
 ## Run your own server
 
@@ -35,7 +44,7 @@ Edit `.env`: set `ROCKGEL_DOMAIN` to your domain and `ROCKGEL_DB_PASSWORD` to a 
 docker compose up -d
 ```
 
-Check it with `curl https://<your domain>/v1/info`. In the app, choose **Use your own server** on the
+Check it with `curl https://<your domain>/v2/info`, and open `https://<your domain>/account` for the web portal. In the app, choose **Use your own server** on the
 Sharing or Backup & restore screen and enter `https://<your domain>`.
 
 Updating: `git pull && docker compose up -d --build`. The database is migrated on start.
@@ -96,7 +105,7 @@ differ are the firewall and DNS screens.
 
 8. **Check it.** `docker compose ps` should show `db` healthy and `server` and `caddy` up. Caddy gets the
    HTTPS certificate in the first minute; follow it with `docker compose logs -f caddy` (Ctrl-C to stop
-   watching). Then, on your computer, open `https://<your domain>/v1/info`, and run the full check from a
+   watching). Then, on your computer, open `https://<your domain>/v2/info`, and run the full check from a
    copy of this repository:
 
    ```bash
@@ -116,7 +125,7 @@ To check the server itself while the certificate is missing, ask it from the Lin
 the firewall:
 
 ```bash
-curl -sk --resolve <your domain>:443:127.0.0.1 https://<your domain>/v1/info
+curl -sk --resolve <your domain>:443:127.0.0.1 https://<your domain>/v2/info
 ```
 
 **Afterwards.** Once logging in with your SSH key works, turn off password logins, so the server can't be
@@ -176,7 +185,7 @@ a second before slowing down. A shared Linode core may be slower, so plan on abo
 | Wedding day, every phone at its 60-a-minute limit | about 13 a second | about 40 on the same day |
 
 **Disk.** Backups take almost all of it: sync messages are deleted once fetched, or after 30 days. Each
-backup key keeps its 3 newest backups (R11.9a). Assuming the partners and the coordinator use cloud backup
+account keeps its 3 newest backups (R11.9a). Assuming the partners and the coordinator use cloud backup
 (9 backups per wedding), plus half again for space the database frees and reuses:
 
 | Size of each backup | Per wedding | Weddings that fit |
@@ -207,6 +216,26 @@ docker compose exec server /rockgel-server cleanup -now 2028-01-01T00:00:00Z
 scripts/api-check.sh https://<your domain>
 ```
 
+This needs [Go](https://go.dev/dl/). It makes a few throwaway accounts with random usernames and deletes them
+at the end. Run it at most once an hour from one address: one of its rows checks the limit of 5 new accounts
+an hour from an address.
+
+### Your privacy policy, terms of use and store links
+
+The server serves `docs/privacy-server.md` and `docs/terms-of-use.md` at `/privacy` and `/terms`, and the app
+links to them when someone creates an account. They describe the Rockgel server, including where it is hosted.
+If you run a server for other people, write your own (Markdown, the same simple form), put them in a folder
+mounted into the `server` container, and set `ROCKGEL_PRIVACY_FILE` and `ROCKGEL_TERMS_FILE` in `.env`.
+`ROCKGEL_APP_LINKS` sets where the invite page and the portal send people to get the app; see `.env.example`.
+
+### Accounts and the IP address
+
+An account's sign-in history keeps the IP address of each sign-in for 30 days, and the server limits
+sign-ins and new accounts per address (docs/cloud-api.md, Limits). Caddy passes the connecting address to the
+server in `X-Real-IP` (`deploy/Caddyfile`), and nothing else records it: Caddy keeps no access log and the
+server's log never includes addresses. If you put another proxy in front, make it set that header to the
+connecting address and drop any the client sent.
+
 ## Development
 
 Requires [Go](https://go.dev/dl/) 1.26 or later. The server uses Go's standard library for HTTP and
@@ -216,10 +245,14 @@ error tracking, CDN or push service (T-R11b step 18). List the full set with `go
 | Path | What |
 |---|---|
 | `cmd/rockgel-server/` | The program: `serve`, `migrate`, `cleanup` |
-| `internal/server/` | The API: backups, mailboxes, invites, info; and the invite page (`/join`, `joinpage/`) |
+| `cmd/api-check/` | The check of a running server against SRS Table 4.7 |
+| `internal/server/` | The API: accounts, backups, mailboxes, invites, info; and the invite page (`/join`, `joinpage/`) |
+| `internal/server/accounts.go` | Accounts, sign-in, devices, approvals (R12) |
+| `internal/server/portal.go`, `portal/` | The web portal (R12.8) |
 | `internal/server/cleanup.go` | Deleting data past its limits (R11.9) |
 | `internal/server/migrations/` | Database schema |
-| `internal/server/api_test.go` | Tests, including each row of SRS Table 4.7 |
+| `internal/server/api_test.go`, `portal_test.go` | Tests, including each row of SRS Table 4.7 |
+| `docs/` | The API and protocol, and the privacy policy and terms of use the server serves |
 | `deploy/Caddyfile` | HTTPS, refusing plain HTTP, no access logs |
 | `scripts/` | Test database, API check |
 
@@ -242,7 +275,8 @@ ROCKGEL_DATABASE_URL='postgres://localhost:5432/rockgel?sslmode=disable' ROCKGEL
 ROCKGEL_DATABASE_PASSWORD=... go run ./cmd/rockgel-server
 ```
 
-This serves plain HTTP on port 8080, for development only. Put Caddy in front for anything else.
+This serves plain HTTP on port 8080, for development only. Put Caddy in front for anything else. Browsers
+allow the portal's password step on `http://localhost:8080/account`, but nowhere else without HTTPS.
 
 ## Licence
 

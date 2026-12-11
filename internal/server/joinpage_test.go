@@ -36,7 +36,11 @@ func TestJoinPageIsServed(t *testing.T) {
 	if ct := res.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
 		t.Fatalf("Content-Type %q", ct)
 	}
-	for _, want := range []string{"Open in Rockgel", androidURL, iosURL, "https://example.org/source"} {
+	want := []string{"Open in Rockgel", "https://example.org/source"}
+	for _, l := range DefaultAppLinks {
+		want = append(want, l.URL)
+	}
+	for _, want := range want {
 		if !strings.Contains(body, want) {
 			t.Errorf("page lacks %q", want)
 		}

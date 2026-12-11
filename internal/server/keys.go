@@ -9,9 +9,10 @@ import (
 	"strings"
 )
 
-// Access keys (SRS R11.8b). A phone derives a 32-byte key and sends it as `Authorization: Bearer <base64url>`.
-// The server only ever stores SHA-256 of it. The key is 256 bits of derived key material, so a fast
-// hash is enough; slow, password-style hashing of the recovery code happens on the phone.
+// Device keys (SRS R11.8b, R12.4c). A device derives a 32-byte key and sends it as
+// `Authorization: Bearer <base64url>`. The server only ever stores SHA-256 of it. The key is 256 bits of
+// derived key material, so a fast hash is enough. The same holds for the login and recovery keys of an
+// account: the slow, password-style hashing (PBKDF2) happens on the device (docs/cloud-api.md).
 const keyBytes = 32
 
 // sum256 is SHA-256 of b, as a slice.
@@ -39,6 +40,9 @@ func decode(text string, n int) ([]byte, bool) {
 	}
 	return b, true
 }
+
+// decodeAny parses unpadded base64url of any length (encrypted blobs inside JSON).
+func decodeAny(text string) ([]byte, error) { return base64.RawURLEncoding.Strict().DecodeString(text) }
 
 // bearerText is the raw token from the Authorization header, used for rate limiting before any other work.
 func bearerText(r *http.Request) (string, bool) {

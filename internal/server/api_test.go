@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,18 +17,20 @@ import (
 
 func TestListBackupsWithNoKey(t *testing.T) {
 	e := newEnv(t, 0)
-	expect(t, 401, e.do("GET", "/v1/backups", "", nil))
+	expect(t, 401, e.do("GET", "/v2/backups", "", nil))
 }
 
 func TestListBackupsWithWrongKey(t *testing.T) {
 	e := newEnv(t, 0)
-	expect(t, 201, e.upload(newKey(), []byte{1}))
-	expect(t, 401, e.do("GET", "/v1/backups", newKey(), nil))
+	a := e.newAccount("JaneDoe88")
+	expect(t, 201, e.upload(a.key, []byte{1}))
+	expect(t, 401, e.do("GET", "/v2/backups", newKey(), nil))
 }
 
 func TestUpload33MiB(t *testing.T) {
 	e := newEnv(t, 0)
-	expect(t, 413, e.upload(newKey(), make([]byte, 33<<20)))
+	a := e.newAccount("JaneDoe88")
+	expect(t, 413, e.upload(a.key, make([]byte, 33<<20)))
 	if e.count("pg_largeobject_metadata") != 0 {
 		t.Fatal("a refused upload left data behind")
 	}
@@ -35,10 +38,10 @@ func TestUpload33MiB(t *testing.T) {
 
 func TestBackupAtTheLimitRoundTrips(t *testing.T) {
 	e := newEnv(t, 0)
-	key := newKey()
+	a := e.newAccount("JaneDoe88")
 	data := randomBytes(MaxBackupBytes)
-	id := e.upload(key, data).json(t)["id"].(string)
-	dl := e.do("GET", "/v1/backups/"+id, key, nil)
+	id := e.upload(a.key, data).json(t)["id"].(string)
+	dl := e.do("GET", "/v2/backups/"+id, a.key, nil)
 	if !bytes.Equal(dl.body, data) {
 		t.Fatal("a 32 MiB backup came back different")
 	}
@@ -49,33 +52,41 @@ func TestRateLimit61st(t *testing.T) {
 		t.Fatalf("limit is %d, want 60", RequestsPerMinute)
 	}
 	e := newEnv(t, RequestsPerMinute)
-	key := newKey()
-	e.upload(key, []byte{1}) // request 1
-	for i := 0; i < 59; i++ {
-		expect(t, 200, e.do("GET", "/v1/backups", key, nil))
+	a := e.newAccount("JaneDoe88")
+	other, _ := e.signIn(a)
+	for i := 0; i < 60; i++ {
+		expect(t, 200, e.do("GET", "/v2/backups", a.key, nil))
 	}
-	expect(t, 429, e.do("GET", "/v1/backups", key, nil))
-	// Another key is not affected, and the next minute starts afresh.
-	expect(t, 201, e.upload(newKey(), []byte{1}))
+	expect(t, 429, e.do("GET", "/v2/backups", a.key, nil))
+	// Another device is not affected, and the next minute starts afresh.
+	expect(t, 200, e.do("GET", "/v2/backups", other, nil))
 	e.clock.Advance(time.Minute)
-	expect(t, 200, e.do("GET", "/v1/backups", key, nil))
+	expect(t, 200, e.do("GET", "/v2/backups", a.key, nil))
 }
 
 func TestFourUploadsKeepThreeNewest(t *testing.T) {
 	e := newEnv(t, 0)
-	key := newKey()
+	a := e.newAccount("JaneDoe88")
+	tablet, _ := e.signIn(a)
 	var ids []string
 	for n := 1; n <= BackupsKept+1; n++ {
 		e.clock.Advance(24 * time.Hour)
+		key := a.key
+		if n%2 == 0 {
+			key = tablet // backups belong to the account, whichever device makes them
+		}
 		ids = append(ids, e.upload(key, []byte{byte(n)}).json(t)["id"].(string))
 	}
-	var listed []string
-	for _, b := range e.do("GET", "/v1/backups", key, nil).json(t)["backups"].([]any) {
+	var listed, devices []string
+	for _, b := range e.do("GET", "/v2/backups", a.key, nil).json(t)["backups"].([]any) {
 		listed = append(listed, b.(map[string]any)["id"].(string))
+		devices = append(devices, b.(map[string]any)["device"].(string))
 	}
-	want := []string{ids[3], ids[2], ids[1]}
-	if !reflect.DeepEqual(listed, want) {
+	if want := []string{ids[3], ids[2], ids[1]}; !reflect.DeepEqual(listed, want) {
 		t.Fatalf("listed %v, want %v", listed, want)
+	}
+	if want := []string{"Tablet", "Pixel 8", "Tablet"}; !reflect.DeepEqual(devices, want) {
+		t.Fatalf("devices %v, want %v", devices, want)
 	}
 	if n := e.count("pg_largeobject_metadata"); n != BackupsKept {
 		t.Fatalf("%d stored backups, want %d: the oldest's data must go with its row", n, BackupsKept)
@@ -84,16 +95,16 @@ func TestFourUploadsKeepThreeNewest(t *testing.T) {
 
 func TestDownloadThenDeleteAll(t *testing.T) {
 	e := newEnv(t, 0)
-	key := newKey()
+	a := e.newAccount("JaneDoe88")
 	data := randomBytes(1000)
-	id := e.upload(key, data).json(t)["id"].(string)
-	dl := e.do("GET", "/v1/backups/"+id, key, nil)
+	id := e.upload(a.key, data).json(t)["id"].(string)
+	dl := e.do("GET", "/v2/backups/"+id, a.key, nil)
 	expect(t, 200, dl)
 	if !bytes.Equal(dl.body, data) || dl.header.Get("Rockgel-Backup-Format") != "1" {
 		t.Fatal("download differs")
 	}
-	expect(t, 204, e.do("DELETE", "/v1/backups", key, nil))
-	if got := string(e.do("GET", "/v1/backups", key, nil).body); got != "{\"backups\":[]}\n" {
+	expect(t, 204, e.do("DELETE", "/v2/backups", a.key, nil))
+	if got := string(e.do("GET", "/v2/backups", a.key, nil).body); got != "{\"backups\":[]}\n" {
 		t.Fatalf("list after delete: %s", got)
 	}
 	if e.count("backups") != 0 || e.count("pg_largeobject_metadata") != 0 {
@@ -103,11 +114,11 @@ func TestDownloadThenDeleteAll(t *testing.T) {
 
 func TestFetchMailboxWithRightKey(t *testing.T) {
 	e := newEnv(t, 0)
-	partner, mailbox := newKey(), newID()
-	expect(t, 201, e.do("PUT", "/v1/mailboxes/"+mailbox, partner, nil))
+	partner, mailbox := e.newAccount("JaneDoe88"), newID()
+	expect(t, 201, e.mailbox(partner.key, mailbox, "group"))
 	payload := randomBytes(200)
-	expect(t, 201, e.send(partner, mailbox, payload))
-	r := e.do("GET", "/v1/mailboxes/"+mailbox+"/messages", partner, nil)
+	expect(t, 201, e.send(partner.key, mailbox, payload))
+	r := e.do("GET", "/v2/mailboxes/"+mailbox+"/messages", partner.key, nil)
 	expect(t, 200, r)
 	msgs := r.json(t)["messages"].([]any)
 	if len(msgs) != 1 {
@@ -123,40 +134,39 @@ func TestFetchMailboxWithRightKey(t *testing.T) {
 	}
 }
 
+// After a member is removed, a removed account gets 403 and a removed viewer's key 401.
 func TestOldKeyAfterMemberRemoved(t *testing.T) {
 	e := newEnv(t, 0)
-	// One key per phone (docs/sync-protocol.md).
-	partner, coordinator, viewer, vendor := newKey(), newKey(), newKey(), newKey()
+	partner, coordinator, vendor := e.newAccount("JaneDoe88"), e.newAccount("Coord"), e.newAccount("PhotoCo")
+	viewer := newKey()
 	group, vendorBox := newID(), newID()
-	e.do("PUT", "/v1/mailboxes/"+group, partner, nil)
-	e.grant(partner, group, coordinator, "writer")
-	e.grant(partner, group, viewer, "reader")
-	e.do("PUT", "/v1/mailboxes/"+vendorBox, partner, nil)
-	e.grant(partner, vendorBox, coordinator, "owner")
-	e.grant(partner, vendorBox, vendor, "reader")
-	expect(t, 200, e.do("GET", "/v1/mailboxes/"+group+"/messages", viewer, nil))
+	e.mailbox(partner.key, group, "group")
+	expect(t, 204, e.grantAccount(partner.key, group, coordinator, "writer"))
+	expect(t, 204, e.grantKey(partner.key, group, viewer, "reader"))
+	e.mailbox(partner.key, vendorBox, "vendor")
+	expect(t, 204, e.grantAccount(partner.key, vendorBox, coordinator, "owner"))
+	expect(t, 204, e.grantAccount(partner.key, vendorBox, vendor, "reader"))
+	expect(t, 200, e.do("GET", "/v2/mailboxes/"+group+"/messages", viewer, nil))
 
-	// Remove the viewer: a new mailbox for the phones that stay, then the old one is deleted (R11.6f).
+	// Remove the viewer and the coordinator: a new mailbox for those who stay, then the old one goes (R11.6f).
 	newBox := newID()
-	e.do("PUT", "/v1/mailboxes/"+newBox, partner, nil)
-	expect(t, 204, e.grant(partner, newBox, coordinator, "writer"))
-	expect(t, 204, e.do("DELETE", "/v1/mailboxes/"+group, partner, nil))
+	e.mailbox(partner.key, newBox, "group")
+	expect(t, 204, e.do("DELETE", "/v2/mailboxes/"+group, partner.key, nil))
 
-	expect(t, 401, e.do("GET", "/v1/mailboxes/"+group+"/messages", viewer, nil))
-	expect(t, 401, e.do("GET", "/v1/mailboxes/"+newBox+"/messages", viewer, nil))
-	expect(t, 200, e.do("GET", "/v1/mailboxes/"+newBox+"/messages", coordinator, nil))
-	expect(t, 200, e.do("GET", "/v1/mailboxes/"+vendorBox+"/messages", vendor, nil))
+	expect(t, 401, e.do("GET", "/v2/mailboxes/"+group+"/messages", viewer, nil))
+	expect(t, 401, e.do("GET", "/v2/mailboxes/"+newBox+"/messages", viewer, nil))
+	expect(t, 403, e.do("GET", "/v2/mailboxes/"+newBox+"/messages", coordinator.key, nil))
+	expect(t, 200, e.do("GET", "/v2/mailboxes/"+vendorBox+"/messages", vendor.key, nil))
 }
 
 func TestInviteUsedOrExpired(t *testing.T) {
 	e := newEnv(t, 0)
-	partner := newKey()
-	e.do("PUT", "/v1/mailboxes/"+newID(), partner, nil)
+	partner := e.newAccount("JaneDoe88")
 	used, old := newID(), newID()
 	for _, tok := range []string{used, old} {
-		expect(t, 201, e.do("POST", "/v1/invites", partner, `{"token":"`+tok+`"}`))
+		expect(t, 201, e.do("POST", "/v2/invites", partner.key, `{"token":"`+tok+`"}`))
 	}
-	request := func(tok string) resp { return e.do("POST", "/v1/invites/"+tok+"/request", "", randomBytes(64)) }
+	request := func(tok string) resp { return e.do("POST", "/v2/invites/"+tok+"/request", "", randomBytes(64)) }
 	expect(t, 202, request(used))
 	expect(t, 410, request(used))
 	e.clock.Advance(72*time.Hour + time.Second)
@@ -166,41 +176,379 @@ func TestInviteUsedOrExpired(t *testing.T) {
 
 func TestVendorKeyOnGroupMailbox(t *testing.T) {
 	e := newEnv(t, 0)
-	partner, vendor := newKey(), newKey()
+	partner, vendor := e.newAccount("JaneDoe88"), e.newAccount("PhotoCo")
 	group, vendorBox := newID(), newID()
-	e.do("PUT", "/v1/mailboxes/"+group, partner, nil)
-	e.do("PUT", "/v1/mailboxes/"+vendorBox, partner, nil)
-	e.grant(partner, vendorBox, vendor, "reader")
-	expect(t, 403, e.do("GET", "/v1/mailboxes/"+group+"/messages", vendor, nil))
+	e.mailbox(partner.key, group, "group")
+	e.mailbox(partner.key, vendorBox, "vendor")
+	e.grantAccount(partner.key, vendorBox, vendor, "reader")
+	expect(t, 403, e.do("GET", "/v2/mailboxes/"+group+"/messages", vendor.key, nil))
 	// A vendor can read, but not write, their own mailbox.
-	expect(t, 200, e.do("GET", "/v1/mailboxes/"+vendorBox+"/messages", vendor, nil))
-	expect(t, 403, e.send(vendor, vendorBox, []byte{1}))
+	expect(t, 200, e.do("GET", "/v2/mailboxes/"+vendorBox+"/messages", vendor.key, nil))
+	expect(t, 403, e.send(vendor.key, vendorBox, []byte{1}))
+}
+
+func TestUsernameTakenInAnyCase(t *testing.T) {
+	e := newEnv(t, 0)
+	e.newAccount("JaneDoe88")
+	a := &testAccount{username: "janedoe88", loginKey: newKey(), recoveryKey: newKey(), key: newKey(), device: newReader()}
+	expect(t, 409, e.do("POST", "/v2/accounts", "", e.createAccountBody(a)))
+	for _, bad := range []string{"ab", "has space", "émile", strings.Repeat("a", 31)} {
+		a := &testAccount{username: bad, loginKey: newKey(), recoveryKey: newKey(), key: newKey(), device: newReader()}
+		expect(t, 400, e.do("POST", "/v2/accounts", "", e.createAccountBody(a)))
+	}
+}
+
+func TestAccountNeedsProofOfWork(t *testing.T) {
+	e := newEnvWith(t, 0, Config{MaxBackupTransfers: 4, PowBits: 16})
+	a := &testAccount{username: "JaneDoe88", loginKey: newKey(), recoveryKey: newKey(), key: newKey(), device: newReader()}
+	body := e.createAccountBody(a)
+	// A real challenge with a counter that doesn't meet it, and a challenge the server never gave.
+	ch := e.do("GET", "/v2/accounts/challenge", "", nil).json(t)["challenge"].(string)
+	noWork := fmt.Sprintf(`{"username":"JaneDoe88","challenge":%q,"counter":%q,"loginKeyHash":%q,"recoveryKeyHash":%q,`+
+		`"wrappedByPassword":%q,"wrappedByRecovery":%q,"keyring":%q,"device":%s}`, ch, encode(make([]byte, 8)),
+		hashOf(a.loginKey), hashOf(a.recoveryKey), encode(randomBytes(60)), encode(randomBytes(60)),
+		encode(randomBytes(500)), deviceJSON(a.device, a.key, "Pixel 8"))
+	if c, _ := decode(ch, 16); powOK(c, make([]byte, 8), 16) {
+		t.Skip("counter 0 happens to meet the challenge")
+	}
+	expect(t, 403, e.do("POST", "/v2/accounts", "", noWork))
+	expect(t, 403, e.do("POST", "/v2/accounts", "", strings.Replace(body, `"challenge":"`, `"challenge":"A`, 1)))
+	expect(t, 201, e.do("POST", "/v2/accounts", "", body))
+	// A challenge works once, and expires after 10 minutes.
+	expect(t, 403, e.do("POST", "/v2/accounts", "", strings.Replace(strings.Replace(body, "JaneDoe88", "Other", 1),
+		hashOf(a.key), hashOf(newKey()), 1)))
+	b := &testAccount{username: "Other", loginKey: newKey(), recoveryKey: newKey(), key: newKey(), device: newReader()}
+	late := e.createAccountBody(b)
+	e.clock.Advance(ChallengeTTL)
+	expect(t, 403, e.do("POST", "/v2/accounts", "", late))
+}
+
+func TestSixthAccountFromOneAddress(t *testing.T) {
+	if AccountsPerIPHour != 5 {
+		t.Fatalf("limit is %d, want 5", AccountsPerIPHour)
+	}
+	e := newEnvWith(t, 0, Config{MaxBackupTransfers: 4, AccountsPerIPHour: AccountsPerIPHour})
+	for i := 0; i < 5; i++ {
+		e.newAccount(fmt.Sprintf("user%d", i))
+	}
+	a := &testAccount{username: "user5", loginKey: newKey(), recoveryKey: newKey(), key: newKey(), device: newReader()}
+	expect(t, 429, e.do("POST", "/v2/accounts", "", e.createAccountBody(a)))
+	e.clock.Advance(time.Hour)
+	expect(t, 201, e.do("POST", "/v2/accounts", "", e.createAccountBody(a)))
+}
+
+func signInBody(username, loginKey, deviceKey string) string {
+	return fmt.Sprintf(`{"username":%q,"loginKey":%q,"device":%s}`, username, loginKey, deviceJSON(newReader(), deviceKey, "Tablet"))
+}
+
+func TestWrongPasswordAndUnknownUserLookAlike(t *testing.T) {
+	e := newEnv(t, 0)
+	a := e.newAccount("JaneDoe88")
+	wrong := e.do("POST", "/v2/sessions", "", signInBody(a.username, newKey(), newKey()))
+	unknown := e.do("POST", "/v2/sessions", "", signInBody("nobody", newKey(), newKey()))
+	expect(t, 401, wrong)
+	expect(t, 401, unknown)
+	if !bytes.Equal(wrong.body, unknown.body) {
+		t.Fatalf("answers differ: %s / %s", wrong.body, unknown.body)
+	}
+}
+
+func TestEleventhFailedSignIn(t *testing.T) {
+	if FailedSignInsPerHour != 10 {
+		t.Fatalf("limit is %d, want 10", FailedSignInsPerHour)
+	}
+	e := newEnv(t, 0)
+	a := e.newAccount("JaneDoe88")
+	for i := 0; i < 10; i++ {
+		expect(t, 401, e.do("POST", "/v2/sessions", "", signInBody(a.username, newKey(), newKey())))
+	}
+	// Even the right password waits until the hour is over.
+	expect(t, 429, e.do("POST", "/v2/sessions", "", signInBody("janedoe88", a.loginKey, newKey())))
+	e.clock.Advance(time.Hour)
+	expect(t, 201, e.do("POST", "/v2/sessions", "", signInBody(a.username, a.loginKey, newKey())))
+}
+
+func TestSignInsPerAddress(t *testing.T) {
+	e := newEnvWith(t, 0, Config{MaxBackupTransfers: 4, SignInsPerIPMinute: SignInsPerIPMinute})
+	for i := 0; i < SignInsPerIPMinute; i++ {
+		expect(t, 401, e.do("POST", "/v2/sessions", "", signInBody(fmt.Sprintf("user%d", i), newKey(), newKey())))
+	}
+	expect(t, 429, e.do("POST", "/v2/sessions", "", signInBody("another", newKey(), newKey())))
+}
+
+func TestSignInWithApproval(t *testing.T) {
+	e := newEnv(t, 0)
+	a := e.newAccount("JaneDoe88")
+	expect(t, 204, e.do("PUT", "/v2/account/settings", a.key, `{"requireApproval":true}`))
+	tablet := newKey()
+	r := e.do("POST", "/v2/sessions", "", signInBody(a.username, a.loginKey, tablet))
+	expect(t, 202, r)
+	pending := r.json(t)
+	code := pending["code"].(string)
+	if len(code) != 6 {
+		t.Fatalf("code %q", code)
+	}
+	wait := "/v2/sessions/" + pending["approval"].(string)
+	expect(t, 202, e.do("GET", wait, "", nil))
+	expect(t, 401, e.do("GET", "/v2/backups", tablet, nil)) // not signed in yet
+
+	list := e.do("GET", "/v2/account/approvals", a.key, nil).json(t)["approvals"].([]any)
+	if len(list) != 1 || list[0].(map[string]any)["code"] != code || list[0].(map[string]any)["name"] != "Tablet" {
+		t.Fatalf("approvals %v", list)
+	}
+	id := list[0].(map[string]any)["id"].(string)
+	expect(t, 204, e.do("POST", "/v2/account/approvals/"+id, a.key, `{"approve":true}`))
+	done := e.do("GET", wait, "", nil)
+	expect(t, 201, done)
+	if done.json(t)["wrappedByPassword"] == nil {
+		t.Fatal("no wrapped account key")
+	}
+	expect(t, 200, e.do("GET", "/v2/backups", tablet, nil))
+	expect(t, 410, e.do("GET", wait, "", nil)) // used
+
+	// Declined, and expired.
+	r = e.do("POST", "/v2/sessions", "", signInBody(a.username, a.loginKey, newKey()))
+	wait = "/v2/sessions/" + r.json(t)["approval"].(string)
+	id = e.do("GET", "/v2/account/approvals", a.key, nil).json(t)["approvals"].([]any)[0].(map[string]any)["id"].(string)
+	expect(t, 204, e.do("POST", "/v2/account/approvals/"+id, a.key, `{"approve":false}`))
+	expect(t, 410, e.do("GET", wait, "", nil))
+	r = e.do("POST", "/v2/sessions", "", signInBody(a.username, a.loginKey, newKey()))
+	wait = "/v2/sessions/" + r.json(t)["approval"].(string)
+	e.clock.Advance(ApprovalTTL)
+	expect(t, 410, e.do("GET", wait, "", nil))
+
+	// The recovery code needs no approval.
+	r = e.do("POST", "/v2/sessions", "", fmt.Sprintf(`{"username":%q,"recoveryLoginKey":%q,"device":%s}`,
+		a.username, a.recoveryKey, deviceJSON(newReader(), newKey(), "New phone")))
+	expect(t, 201, r)
+	if r.json(t)["wrappedByRecovery"] == nil {
+		t.Fatal("no account key wrapped by the recovery code")
+	}
+
+	// Turning approval off needs the password.
+	expect(t, 401, e.do("PUT", "/v2/account/settings", a.key, `{"requireApproval":false}`))
+	expect(t, 204, e.do("PUT", "/v2/account/settings", a.key, `{"requireApproval":false,"currentLoginKey":"`+a.loginKey+`"}`))
+}
+
+func TestSignedOutOrDeletedKey(t *testing.T) {
+	e := newEnv(t, 0)
+	a := e.newAccount("JaneDoe88")
+	tablet, tabletID := e.signIn(a)
+	phone, _ := e.signIn(a)
+	expect(t, 401, e.do("DELETE", "/v2/account/devices/"+tabletID, a.key, `{"currentLoginKey":"`+newKey()+`"}`))
+	expect(t, 204, e.do("DELETE", "/v2/account/devices/"+tabletID, a.key, `{"currentLoginKey":"`+a.loginKey+`"}`))
+	expect(t, 401, e.do("GET", "/v2/account", tablet, nil))
+	expect(t, 204, e.do("DELETE", "/v2/sessions/self", phone, nil))
+	expect(t, 401, e.do("GET", "/v2/account", phone, nil))
+	expect(t, 204, e.do("DELETE", "/v2/account", a.key, `{"currentLoginKey":"`+a.loginKey+`"}`))
+	expect(t, 401, e.do("GET", "/v2/account", a.key, nil))
+	expect(t, 401, e.do("POST", "/v2/sessions", "", signInBody(a.username, a.loginKey, newKey())))
+}
+
+func TestViewerKeyCantBeGroupOwner(t *testing.T) {
+	e := newEnv(t, 0)
+	partner, coordinator := e.newAccount("JaneDoe88"), e.newAccount("Coord")
+	group, vendorBox, inbox := newID(), newID(), newID()
+	e.mailbox(partner.key, group, "group")
+	e.mailbox(partner.key, vendorBox, "vendor")
+	viewer := newKey()
+	expect(t, 409, e.grantKey(partner.key, group, viewer, "owner"))
+	expect(t, 409, e.grantKey(partner.key, group, viewer, "writer"))
+	expect(t, 409, e.grantKey(partner.key, vendorBox, viewer, "reader"))
+	expect(t, 409, e.grantAccount(partner.key, vendorBox, coordinator, "writer"))
+	expect(t, 409, e.grantKey(partner.key, group, coordinator.key, "reader")) // an account's device key
+	expect(t, 204, e.grantKey(partner.key, group, viewer, "reader"))
+	// An inbox takes only send keys.
+	expect(t, 201, e.mailbox(partner.key, inbox, "inbox"))
+	expect(t, 409, e.grantAccount(partner.key, inbox, coordinator, "owner"))
+	expect(t, 204, e.grantKey(partner.key, inbox, newKey(), "sender"))
+	expect(t, 409, e.mailbox(partner.key, newID(), "inbox")) // one inbox per account
+	// A viewer's device key can't make a group or vendor mailbox, or use account calls.
+	expect(t, 403, e.mailbox(viewer, newID(), "group"))
+	expect(t, 403, e.do("GET", "/v2/backups", viewer, nil))
+	expect(t, 403, e.do("POST", "/v2/invites", viewer, `{"token":"`+newID()+`"}`))
+}
+
+func TestKeyringFromAnOlderVersion(t *testing.T) {
+	e := newEnv(t, 0)
+	a := e.newAccount("JaneDoe88")
+	tablet, _ := e.signIn(a)
+	put := func(key string, base int) resp {
+		return e.do("PUT", "/v2/account/keyring", key, fmt.Sprintf(`{"keyring":%q,"baseVersion":%d}`, encode(randomBytes(100)), base))
+	}
+	r := put(a.key, 1)
+	expect(t, 200, r)
+	if r.json(t)["keyringVersion"] != float64(2) {
+		t.Fatalf("version %v", r.json(t))
+	}
+	conflict := put(tablet, 1)
+	expect(t, 409, conflict)
+	if conflict.json(t)["keyringVersion"] != float64(2) {
+		t.Fatalf("conflict %s", conflict.body)
+	}
+	got := e.do("GET", "/v2/account/keyring", tablet, nil).json(t)
+	if got["keyringVersion"] != float64(2) {
+		t.Fatalf("keyring %v", got)
+	}
+	expect(t, 200, put(tablet, 2))
+	expect(t, 413, e.do("PUT", "/v2/account/keyring", a.key, fmt.Sprintf(`{"keyring":%q,"baseVersion":3}`, encode(randomBytes(MaxKeyringBytes+1)))))
+}
+
+func TestChangePasswordNeedsProof(t *testing.T) {
+	e := newEnv(t, 0)
+	a := e.newAccount("JaneDoe88")
+	tablet, _ := e.signIn(a)
+	newLogin := newKey()
+	body := func(proof string) string {
+		return fmt.Sprintf(`{%s"newLoginKeyHash":%q,"wrappedByPassword":%q}`, proof, hashOf(newLogin), encode(randomBytes(60)))
+	}
+	expect(t, 401, e.do("PUT", "/v2/account/password", a.key, body("")))
+	expect(t, 401, e.do("PUT", "/v2/account/password", a.key, body(`"currentLoginKey":"`+newKey()+`",`)))
+	// With the recovery code instead of the password.
+	expect(t, 204, e.do("PUT", "/v2/account/password", a.key, body(`"recoveryLoginKey":"`+a.recoveryKey+`",`)))
+	expect(t, 401, e.do("POST", "/v2/sessions", "", signInBody(a.username, a.loginKey, newKey())))
+	expect(t, 201, e.do("POST", "/v2/sessions", "", signInBody(a.username, newLogin, newKey())))
+	expect(t, 200, e.do("GET", "/v2/account", tablet, nil)) // other devices stay signed in
+	// Replacing the recovery code needs the password.
+	rec := fmt.Sprintf(`{"currentLoginKey":%q,"recoveryKeyHash":%q,"wrappedByRecovery":%q}`, newLogin, hashOf(newKey()), encode(randomBytes(60)))
+	expect(t, 204, e.do("PUT", "/v2/account/recovery", a.key, rec))
+	expect(t, 401, e.do("POST", "/v2/sessions", "", fmt.Sprintf(`{"username":%q,"recoveryLoginKey":%q,"device":%s}`,
+		a.username, a.recoveryKey, deviceJSON(newReader(), newKey(), "x"))))
 }
 
 // Flows beyond Table 4.7.
 
-func TestRemovingVendorEndsKey(t *testing.T) {
+func TestAccountAndDevices(t *testing.T) {
+	e := newEnvWith(t, 0, Config{MaxBackupTransfers: 4, ClientIPHeader: "X-Real-IP"})
+	a := e.newAccount("JaneDoe88")
+	e.clock.Advance(time.Second)
+	r := e.do("POST", "/v2/sessions", "", signInBody(a.username, a.loginKey, newKey()), "X-Real-IP", "203.0.113.7")
+	expect(t, 201, r)
+	expect(t, 204, e.do("PUT", "/v2/account/devices/self", a.key, `{"name":"Jane's Pixel"}`))
+	expect(t, 400, e.do("PUT", "/v2/account/devices/self", a.key, `{"name":"`+strings.Repeat("x", 41)+`"}`))
+	acct := e.do("GET", "/v2/account", a.key, nil).json(t)
+	if acct["username"] != "JaneDoe88" || acct["requireApproval"] != false {
+		t.Fatalf("account %v", acct)
+	}
+	devices := acct["devices"].([]any)
+	if len(devices) != 2 || devices[0].(map[string]any)["name"] != "Jane's Pixel" || devices[0].(map[string]any)["current"] != true ||
+		devices[1].(map[string]any)["current"] != false {
+		t.Fatalf("devices %v", devices)
+	}
+	signIns := acct["signIns"].([]any)
+	if len(signIns) != 2 || signIns[0].(map[string]any)["ip"] != "203.0.113.7" || signIns[0].(map[string]any)["via"] != "Tablet" {
+		t.Fatalf("sign-ins %v", signIns)
+	}
+	// The sign-in history covers 30 days.
+	e.clock.Advance(SignInHistory + time.Minute)
+	if n := len(e.do("GET", "/v2/account", a.key, nil).json(t)["signIns"].([]any)); n != 0 {
+		t.Fatalf("%d sign-ins after 30 days", n)
+	}
+}
+
+func TestTwentyDevices(t *testing.T) {
 	e := newEnv(t, 0)
-	partner, vendor, box := newKey(), newKey(), newID()
-	e.do("PUT", "/v1/mailboxes/"+box, partner, nil)
-	e.grant(partner, box, vendor, "reader")
-	e.do("DELETE", "/v1/mailboxes/"+box, partner, nil)
-	expect(t, 401, e.do("GET", "/v1/mailboxes/"+box+"/messages", vendor, nil))
+	a := e.newAccount("JaneDoe88")
+	for i := 1; i < MaxDevices; i++ {
+		e.signIn(a)
+	}
+	expect(t, 409, e.do("POST", "/v2/sessions", "", signInBody(a.username, a.loginKey, newKey())))
+	expect(t, 409, e.do("POST", "/v2/sessions", "", signInBody(a.username, a.loginKey, a.key))) // a key in use
+}
+
+func TestMembersAndReaders(t *testing.T) {
+	e := newEnv(t, 0)
+	jane, sam := e.newAccount("JaneDoe88"), e.newAccount("SamR")
+	samTablet, samTabletID := e.signIn(sam)
+	viewer := newKey()
+	group := newID()
+	e.mailbox(jane.key, group, "group")
+	e.grantAccount(jane.key, group, sam, "owner")
+	e.grantKey(jane.key, group, viewer, "reader")
+	m := e.do("GET", "/v2/mailboxes/"+group+"/members", viewer, nil)
+	expect(t, 200, m)
+	list := m.json(t)
+	accounts := list["accounts"].([]any)
+	if len(accounts) != 2 || accounts[1].(map[string]any)["username"] != "SamR" ||
+		len(accounts[1].(map[string]any)["devices"].([]any)) != 2 || len(list["keys"].([]any)) != 1 {
+		t.Fatalf("members %s", m.body)
+	}
+
+	// Jane registers a reader for Sam's tablet; messages wait for it until the tablet is signed out.
+	reader := newReader()
+	expect(t, 200, e.do("PUT", "/v2/mailboxes/"+group+"/readers/"+reader, jane.key,
+		fmt.Sprintf(`{"accountId":%q,"deviceId":%q}`, sam.id, samTabletID)))
+	expect(t, 403, e.do("PUT", "/v2/mailboxes/"+group+"/readers/"+newReader(), viewer, fmt.Sprintf(`{"keyHash":%q}`, hashOf(viewer))))
+	expect(t, 409, e.do("PUT", "/v2/mailboxes/"+group+"/readers/"+newReader(), jane.key, fmt.Sprintf(`{"keyHash":%q}`, hashOf(newKey()))))
+	janeReader := newReader()
+	e.do("PUT", "/v2/mailboxes/"+group+"/readers/"+janeReader, jane.key, nil)
+	e.send(jane.key, group, []byte{1})
+	expect(t, 204, e.do("POST", "/v2/mailboxes/"+group+"/ack", jane.key, `{"reader":"`+janeReader+`","upTo":1}`))
+	if e.count("messages") != 1 {
+		t.Fatal("message not kept for the tablet")
+	}
+	expect(t, 204, e.do("DELETE", "/v2/sessions/self", samTablet, nil))
+	if e.count("messages") != 0 || e.count("mailbox_readers") != 1 {
+		t.Fatal("the signed-out tablet's reader and messages remain")
+	}
+	accounts = e.do("GET", "/v2/mailboxes/"+group+"/members", jane.key, nil).json(t)["accounts"].([]any)
+	if len(accounts[1].(map[string]any)["devices"].([]any)) != 1 {
+		t.Fatalf("the signed-out device is still listed: %v", accounts)
+	}
+}
+
+func TestDeletingAnAccount(t *testing.T) {
+	e := newEnv(t, 0)
+	jane, sam, vendor := e.newAccount("JaneDoe88"), e.newAccount("SamR"), e.newAccount("PhotoCo")
+	group, vendorBox, inbox, solo := newID(), newID(), newID(), newID()
+	e.mailbox(jane.key, group, "group")
+	e.grantAccount(jane.key, group, sam, "owner")
+	e.mailbox(jane.key, vendorBox, "vendor")
+	e.grantAccount(jane.key, vendorBox, vendor, "reader")
+	e.mailbox(sam.key, inbox, "inbox")
+	e.mailbox(sam.key, solo, "group") // owned by Sam alone
+	e.upload(sam.key, []byte{1})
+	e.do("POST", "/v2/invites", sam.key, `{"token":"`+newID()+`"}`)
+	e.do("PUT", "/v2/account/settings", sam.key, `{"requireApproval":true}`)
+	e.do("POST", "/v2/sessions", "", signInBody(sam.username, sam.loginKey, newKey()))
+
+	expect(t, 401, e.do("DELETE", "/v2/account", sam.key, `{}`))
+	expect(t, 204, e.do("DELETE", "/v2/account", sam.key, `{"currentLoginKey":"`+sam.loginKey+`"}`))
+	var n int
+	if err := e.pool.QueryRow(t.Context(), `
+		SELECT (SELECT count(*) FROM accounts WHERE username = 'SamR') + (SELECT count(*) FROM backups)
+		     + (SELECT count(*) FROM invites) + (SELECT count(*) FROM approvals)
+		     + (SELECT count(*) FROM access_keys WHERE account_id IS NULL)
+		     + (SELECT count(*) FROM pg_largeobject_metadata)`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("%d rows of Sam's data remain", n)
+	}
+	if e.count("sign_ins") != 2 { // Jane's and the vendor's
+		t.Fatalf("%d sign-ins", e.count("sign_ins"))
+	}
+	for box, want := range map[string]int{group: 200, vendorBox: 200, inbox: 404, solo: 404} {
+		if got := e.do("GET", "/v2/mailboxes/"+box+"/messages", jane.key, nil).status; got != want {
+			t.Errorf("mailbox: %d, want %d", got, want)
+		}
+	}
+	// The username is free again.
+	e.newAccount("samr")
 }
 
 func TestInviteFlow(t *testing.T) {
 	e := newEnv(t, 0)
-	partner := newKey()
-	e.do("PUT", "/v1/mailboxes/"+newID(), partner, nil)
+	partner := e.newAccount("JaneDoe88")
 	tok := newID()
-	e.do("POST", "/v1/invites", partner, `{"token":"`+tok+`"}`)
+	e.do("POST", "/v2/invites", partner.key, `{"token":"`+tok+`"}`)
 
-	expect(t, 202, e.do("GET", "/v1/invites/"+tok+"/response", "", nil))
-	expect(t, 409, e.do("POST", "/v1/invites/"+tok+"/approve", partner, []byte{1}))
+	expect(t, 202, e.do("GET", "/v2/invites/"+tok+"/response", "", nil))
+	expect(t, 409, e.do("POST", "/v2/invites/"+tok+"/approve", partner.key, []byte{1}))
 
 	joinRequest := randomBytes(100)
-	e.do("POST", "/v1/invites/"+tok+"/request", "", joinRequest)
-	st := e.do("GET", "/v1/invites/"+tok, partner, nil).json(t)
+	e.do("POST", "/v2/invites/"+tok+"/request", "", joinRequest)
+	st := e.do("GET", "/v2/invites/"+tok, partner.key, nil).json(t)
 	if st["state"] != "requested" {
 		t.Fatalf("state %v", st["state"])
 	}
@@ -209,19 +557,19 @@ func TestInviteFlow(t *testing.T) {
 		t.Fatal("join request differs")
 	}
 
-	stranger := newKey() // another phone's key can't approve
-	e.do("PUT", "/v1/mailboxes/"+newID(), stranger, nil)
-	expect(t, 403, e.do("POST", "/v1/invites/"+tok+"/approve", stranger, []byte{1}))
+	// Another device, even of the same account, can't approve: only the one that made the invite.
+	tablet, _ := e.signIn(partner)
+	expect(t, 403, e.do("POST", "/v2/invites/"+tok+"/approve", tablet, []byte{1}))
 
 	welcome := randomBytes(300)
-	expect(t, 204, e.do("POST", "/v1/invites/"+tok+"/approve", partner, welcome))
-	answer := e.do("GET", "/v1/invites/"+tok+"/response", "", nil)
+	expect(t, 204, e.do("POST", "/v2/invites/"+tok+"/approve", partner.key, welcome))
+	answer := e.do("GET", "/v2/invites/"+tok+"/response", "", nil)
 	expect(t, 200, answer)
 	if !bytes.Equal(answer.body, welcome) {
 		t.Fatal("welcome differs")
 	}
-	expect(t, 204, e.do("DELETE", "/v1/invites/"+tok+"/response", "", nil)) // the joiner has it: used
-	expect(t, 410, e.do("GET", "/v1/invites/"+tok+"/response", "", nil))
+	expect(t, 204, e.do("DELETE", "/v2/invites/"+tok+"/response", "", nil)) // the joiner has it: used
+	expect(t, 410, e.do("GET", "/v2/invites/"+tok+"/response", "", nil))
 	if e.count("invites") != 0 {
 		t.Fatal("a used invite was kept")
 	}
@@ -230,11 +578,10 @@ func TestInviteFlow(t *testing.T) {
 // Each invite step can be repeated when its answer is lost, without letting the invite work twice.
 func TestInviteRetries(t *testing.T) {
 	e := newEnv(t, 0)
-	partner := newKey()
-	e.do("PUT", "/v1/mailboxes/"+newID(), partner, nil)
+	partner := e.newAccount("JaneDoe88").key
 	tok := newID()
-	e.do("POST", "/v1/invites", partner, `{"token":"`+tok+`"}`)
-	path := "/v1/invites/" + tok
+	e.do("POST", "/v2/invites", partner, `{"token":"`+tok+`"}`)
+	path := "/v2/invites/" + tok
 
 	joinRequest := randomBytes(100)
 	expect(t, 202, e.do("POST", path+"/request", "", joinRequest))
@@ -254,7 +601,7 @@ func TestInviteRetries(t *testing.T) {
 	if again := e.do("GET", path+"/response", "", nil); again.status != 200 || !bytes.Equal(again.body, welcome) {
 		t.Fatalf("second collection: %d", again.status)
 	}
-	// A phone that never confirms: the approval goes an hour after it was first collected.
+	// A device that never confirms: the approval goes an hour after it was first collected.
 	e.clock.Advance(time.Second)
 	expect(t, 410, e.do("GET", path+"/response", "", nil))
 	expect(t, 410, e.do("DELETE", path+"/response", "", nil))
@@ -268,36 +615,35 @@ func TestInviteRetries(t *testing.T) {
 
 func TestDeclinedAndCancelledInvitesEnd(t *testing.T) {
 	e := newEnv(t, 0)
-	partner := newKey()
-	e.do("PUT", "/v1/mailboxes/"+newID(), partner, nil)
+	partner := e.newAccount("JaneDoe88").key
 	a, b := newID(), newID()
 	for _, tok := range []string{a, b} {
-		e.do("POST", "/v1/invites", partner, `{"token":"`+tok+`"}`)
+		e.do("POST", "/v2/invites", partner, `{"token":"`+tok+`"}`)
 	}
-	e.do("POST", "/v1/invites/"+a+"/request", "", []byte{1})
-	expect(t, 204, e.do("POST", "/v1/invites/"+a+"/decline", partner, nil))
-	expect(t, 410, e.do("GET", "/v1/invites/"+a+"/response", "", nil))
-	expect(t, 410, e.do("POST", "/v1/invites/"+a+"/request", "", []byte{1}))
-	expect(t, 204, e.do("DELETE", "/v1/invites/"+b, partner, nil))
-	expect(t, 410, e.do("POST", "/v1/invites/"+b+"/request", "", []byte{1}))
+	e.do("POST", "/v2/invites/"+a+"/request", "", []byte{1})
+	expect(t, 204, e.do("POST", "/v2/invites/"+a+"/decline", partner, nil))
+	expect(t, 410, e.do("GET", "/v2/invites/"+a+"/response", "", nil))
+	expect(t, 410, e.do("POST", "/v2/invites/"+a+"/request", "", []byte{1}))
+	expect(t, 204, e.do("DELETE", "/v2/invites/"+b, partner, nil))
+	expect(t, 410, e.do("POST", "/v2/invites/"+b+"/request", "", []byte{1}))
 }
 
 func TestMessagesDeletedOnceEveryReaderAcks(t *testing.T) {
 	e := newEnv(t, 0)
-	partner, box := newKey(), newID()
-	e.do("PUT", "/v1/mailboxes/"+box, partner, nil)
+	partner, box := e.newAccount("JaneDoe88"), newID()
+	tablet, _ := e.signIn(partner)
+	e.mailbox(partner.key, box, "group")
 	phoneA, phoneB := newReader(), newReader()
-	for _, rd := range []string{phoneA, phoneB} {
-		expect(t, 200, e.do("PUT", "/v1/mailboxes/"+box+"/readers/"+rd, partner, nil))
-	}
+	expect(t, 200, e.do("PUT", "/v2/mailboxes/"+box+"/readers/"+phoneA, partner.key, nil))
+	expect(t, 200, e.do("PUT", "/v2/mailboxes/"+box+"/readers/"+phoneB, tablet, nil))
 	for i := 0; i < 3; i++ {
-		e.send(partner, box, []byte{byte(i)})
+		e.send(partner.key, box, []byte{byte(i)})
 	}
 	ack := func(rd string, upTo int) resp {
-		return e.do("POST", "/v1/mailboxes/"+box+"/ack", partner, fmt.Sprintf(`{"reader":"%s","upTo":%d}`, rd, upTo))
+		return e.do("POST", "/v2/mailboxes/"+box+"/ack", partner.key, fmt.Sprintf(`{"reader":"%s","upTo":%d}`, rd, upTo))
 	}
 	count := func() int {
-		return len(e.do("GET", "/v1/mailboxes/"+box+"/messages", partner, nil).json(t)["messages"].([]any))
+		return len(e.do("GET", "/v2/mailboxes/"+box+"/messages", partner.key, nil).json(t)["messages"].([]any))
 	}
 
 	expect(t, 204, ack(phoneA, 3))
@@ -312,49 +658,59 @@ func TestMessagesDeletedOnceEveryReaderAcks(t *testing.T) {
 	if count() != 0 {
 		t.Fatal("want none left")
 	}
-	if seq := e.send(partner, box, []byte{9}).json(t)["seq"].(float64); seq != 4 {
+	if seq := e.send(partner.key, box, []byte{9}).json(t)["seq"].(float64); seq != 4 {
 		t.Fatalf("next seq %v, want 4", seq)
 	}
 }
 
 func TestWriterCannotManage(t *testing.T) {
 	e := newEnv(t, 0)
-	partner, coordinator, box := newKey(), newKey(), newID()
-	e.do("PUT", "/v1/mailboxes/"+box, partner, nil)
-	e.grant(partner, box, coordinator, "writer")
-	expect(t, 201, e.send(coordinator, box, []byte{1}))
-	expect(t, 200, e.do("GET", "/v1/mailboxes/"+box+"/messages", coordinator, nil))
-	expect(t, 200, e.do("PUT", "/v1/mailboxes/"+box+"/readers/"+newReader(), coordinator, nil))
-	expect(t, 403, e.do("DELETE", "/v1/mailboxes/"+box+"/grants/"+hashOf(partner), coordinator, nil))
-	expect(t, 403, e.grant(coordinator, box, newKey(), "owner"))
-	expect(t, 403, e.do("DELETE", "/v1/mailboxes/"+box, coordinator, nil))
+	partner, coordinator, box := e.newAccount("JaneDoe88"), e.newAccount("Coord"), newID()
+	e.mailbox(partner.key, box, "group")
+	e.grantAccount(partner.key, box, coordinator, "writer")
+	expect(t, 201, e.send(coordinator.key, box, []byte{1}))
+	expect(t, 200, e.do("GET", "/v2/mailboxes/"+box+"/messages", coordinator.key, nil))
+	expect(t, 200, e.do("PUT", "/v2/mailboxes/"+box+"/readers/"+newReader(), coordinator.key, nil))
+	expect(t, 403, e.do("DELETE", "/v2/mailboxes/"+box+"/grants/accounts/"+partner.id, coordinator.key, nil))
+	expect(t, 403, e.grantKey(coordinator.key, box, newKey(), "reader"))
+	expect(t, 403, e.do("DELETE", "/v2/mailboxes/"+box, coordinator.key, nil))
+	expect(t, 409, e.do("DELETE", "/v2/mailboxes/"+box+"/grants/accounts/"+partner.id, partner.key, nil)) // last owner
 }
 
-func TestBackupAndSyncKeysDontMix(t *testing.T) {
+func TestViewerInbox(t *testing.T) {
 	e := newEnv(t, 0)
-	key := newKey()
-	e.upload(key, []byte{1})
-	expect(t, 403, e.do("PUT", "/v1/mailboxes/"+newID(), key, nil))
-	sync := newKey()
-	e.do("PUT", "/v1/mailboxes/"+newID(), sync, nil)
-	expect(t, 403, e.do("GET", "/v1/backups", sync, nil))
+	partner := e.newAccount("JaneDoe88")
+	viewer, sendKey, inbox := newKey(), newKey(), newID()
+	expect(t, 201, e.mailbox(viewer, inbox, "inbox"))
+	expect(t, 200, e.mailbox(viewer, inbox, "inbox")) // a retry
+	expect(t, 409, e.mailbox(partner.key, inbox, "inbox"))
+	expect(t, 204, e.grantKey(viewer, inbox, sendKey, "sender"))
+	expect(t, 201, e.send(sendKey, inbox, []byte{1}))
+	expect(t, 403, e.do("GET", "/v2/mailboxes/"+inbox+"/messages", sendKey, nil))
+	expect(t, 200, e.do("GET", "/v2/mailboxes/"+inbox+"/messages", viewer, nil))
 }
 
 func TestInfo(t *testing.T) {
 	e := newEnv(t, 0)
-	info := e.do("GET", "/v1/info", "", nil).json(t)
-	if info["service"] != "rockgel-server" || info["apiVersion"] != float64(APIVersion) || info["requestsPerMinute"] != float64(60) {
+	info := e.do("GET", "/v2/info", "", nil).json(t)
+	if info["service"] != "rockgel-server" || info["apiVersion"] != float64(2) || info["requestsPerMinute"] != float64(60) ||
+		!strings.HasSuffix(info["portal"].(string), "/account") || !strings.HasSuffix(info["privacyPolicy"].(string), "/privacy") ||
+		!strings.HasSuffix(info["termsOfUse"].(string), "/terms") {
 		t.Fatalf("info %v", info)
 	}
+	expect(t, 404, e.do("GET", "/v1/info", "", nil))
 }
 
 func TestCleanup(t *testing.T) {
 	e := newEnv(t, 0)
-	e.upload(newKey(), []byte{1})
-	partner, box := newKey(), newID()
-	e.do("PUT", "/v1/mailboxes/"+box, partner, nil)
-	e.send(partner, box, []byte{1})
-	e.do("POST", "/v1/invites", partner, `{"token":"`+newID()+`"}`)
+	owner := e.newAccount("BackupOwner")
+	e.upload(owner.key, []byte{1})
+	partner, box := e.newAccount("JaneDoe88"), newID()
+	e.mailbox(partner.key, box, "group")
+	e.send(partner.key, box, []byte{1})
+	e.do("POST", "/v2/invites", partner.key, `{"token":"`+newID()+`"}`)
+	e.do("PUT", "/v2/account/settings", partner.key, `{"requireApproval":true}`)
+	e.do("POST", "/v2/sessions", "", signInBody(partner.username, partner.loginKey, newKey()))
 	run := func(d time.Duration) CleanupReport {
 		rep, err := Cleanup(t.Context(), e.pool, e.clock.Now().Add(d))
 		if err != nil {
@@ -362,29 +718,48 @@ func TestCleanup(t *testing.T) {
 		}
 		return rep
 	}
-	if rep := run(71 * time.Hour); rep != (CleanupReport{}) {
+	if rep := run(9 * time.Minute); rep != (CleanupReport{}) {
 		t.Fatalf("removed too early: %v", rep)
+	}
+	run(11 * time.Minute)
+	if e.count("approvals") != 0 {
+		t.Fatal("an approval outlived 10 minutes")
 	}
 	run(73 * time.Hour)
 	if e.count("invites") != 0 || e.count("messages") != 1 {
 		t.Fatal("after 73 hours")
 	}
 	run(31 * 24 * time.Hour)
-	if e.count("messages") != 0 || e.count("backups") != 1 || e.count("mailboxes") != 1 {
+	if e.count("messages") != 0 || e.count("sign_ins") != 0 || e.count("backups") != 1 || e.count("mailboxes") != 1 {
 		t.Fatal("after 31 days")
 	}
 	run(5 * 31 * 24 * time.Hour)
-	if e.count("backups") != 1 || e.count("mailboxes") != 1 {
+	if e.count("access_keys") != 2 || e.count("mailboxes") != 1 {
 		t.Fatal("removed before 6 months unused")
 	}
 	run(7 * 31 * 24 * time.Hour)
-	if e.count("backups") != 0 || e.count("pg_largeobject_metadata") != 0 || e.count("mailboxes") != 0 || e.count("access_keys") != 0 {
-		t.Fatal("after 7 months")
+	if e.count("access_keys") != 0 || e.count("mailboxes") != 0 || e.count("accounts") != 2 || e.count("backups") != 1 {
+		t.Fatal("after 7 months: devices and mailboxes go, accounts and backups stay")
+	}
+	run(11 * 31 * 24 * time.Hour)
+	if e.count("accounts") != 2 {
+		t.Fatal("an account went before 12 months unused")
+	}
+	run(13 * 31 * 24 * time.Hour)
+	if e.count("accounts") != 0 || e.count("backups") != 0 || e.count("pg_largeobject_metadata") != 0 {
+		t.Fatal("after 13 months")
 	}
 }
 
+// The schema holds nothing identifying beyond what R12 allows: usernames, device names and the IP
+// addresses of the sign-in history and pending approvals. No email address or phone number, ever.
 func TestNothingIdentifyingInSchema(t *testing.T) {
 	e := newEnv(t, 0)
+	allowed := map[string]bool{
+		"accounts.username": true, "accounts.username_lower": true, "access_keys.device_name": true,
+		"backups.device_name": true, "sign_ins.ip": true, "approvals.ip": true, "approvals.device_name": true,
+		"accounts.wrapped_password": true, // the account key, encrypted with a key from the password
+	}
 	rows, err := e.pool.Query(t.Context(),
 		"SELECT table_name || '.' || column_name FROM information_schema.columns WHERE table_schema = 'public'")
 	if err != nil {
@@ -394,8 +769,10 @@ func TestNothingIdentifyingInSchema(t *testing.T) {
 	for rows.Next() {
 		var c string
 		_ = rows.Scan(&c)
-		for _, bad := range []string{"ip", "name", "email", "phone"} {
-			if bytes.Contains([]byte(c), []byte(bad)) {
+		column := strings.SplitN(c, ".", 2)[1]
+		words := "_" + column + "_"
+		for _, bad := range []string{"_ip_", "name", "email", "phone", "address", "password", "real"} {
+			if strings.Contains(words, bad) && !allowed[c] {
 				t.Errorf("column %s looks identifying", c)
 			}
 		}

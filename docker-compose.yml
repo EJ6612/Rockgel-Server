@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# The whole Rockgel server: PostgreSQL, the API, and Caddy for HTTPS (R11.10b).
+# The whole Rockgel server: PostgreSQL, the API and web portal, and Caddy for HTTPS (R11.10b).
 #   cp .env.example .env    # then set ROCKGEL_DOMAIN and ROCKGEL_DB_PASSWORD
 #   docker compose up -d
 #
@@ -54,6 +54,13 @@ services:
       # Refuse new data (507) past this many MB, so a full disk can never stop the database. Sized for
       # a 50 GB disk, leaving room for the system, Docker and space PostgreSQL frees and reuses.
       ROCKGEL_MAX_STORAGE_MB: ${ROCKGEL_MAX_STORAGE_MB:-25000}
+      # Caddy passes the connecting address in this header (deploy/Caddyfile), for the sign-in history.
+      ROCKGEL_CLIENT_IP_HEADER: X-Real-IP
+      # Where to get the app, on the invite page and the web portal, and your own policy and terms if you
+      # changed them (mount the files into the container). See .env.example.
+      ROCKGEL_APP_LINKS: ${ROCKGEL_APP_LINKS:-}
+      ROCKGEL_PRIVACY_FILE: ${ROCKGEL_PRIVACY_FILE:-}
+      ROCKGEL_TERMS_FILE: ${ROCKGEL_TERMS_FILE:-}
     mem_limit: 128m
     depends_on:
       db: { condition: service_healthy }

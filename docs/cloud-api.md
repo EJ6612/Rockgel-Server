@@ -110,7 +110,7 @@ be signed out without touching the others (R12.4e).
 
 | Limit | Value | Answer when exceeded |
 |---|---|---|
-| Requests per minute, per device key or invite token | 60 | `429 Too Many Requests` |
+| Requests per minute, per device key, invite token, approval token or web portal session | 60 | `429 Too Many Requests` |
 | New accounts per IP address | 5 an hour | `429` |
 | Sign-in attempts per IP address | 20 a minute | `429` |
 | Failed sign-ins per username | 10 an hour; then that username can't sign in until the hour is over | `429` |
@@ -124,7 +124,9 @@ be signed out without touching the others (R12.4e).
 | Data stored on the whole server | Set by whoever runs it (`ROCKGEL_MAX_STORAGE_MB`), so the disk never fills | `507 Insufficient Storage` on uploads, sends, new accounts and invite requests or approvals; reading and deleting still work |
 | Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a backup | The connection is closed |
 
-The limits by IP address are counted in memory only, for an hour at most.
+The limits by IP address are counted in memory only, for an hour at most. Behind an HTTPS proxy, the server
+takes the address from the header named by `ROCKGEL_CLIENT_IP_HEADER` (`X-Real-IP` with the Caddy set-up in
+this repository, which sets it to the connecting address and drops any the client sent).
 
 ## Data kept, and for how long (R11.9, R12)
 
@@ -449,13 +451,18 @@ out, which only the server knows (R12.4e, R12.7c):
 `reader` is a random 16-byte id chosen for this mailbox, meaning nothing elsewhere. Messages sent from now on
 are kept for it: `200 OK` with `{"ackedSeq": <n>}`, the last sequence number it is treated as having.
 Registering again changes nothing. Messages are kept until every registered reader acknowledges them, or for 30
-days. An owner may register a reader for another member, so messages are kept for them from that moment
-([sync-protocol.md](sync-protocol.md#removing-a-member-r116f)).
+days.
+
+A reader belongs to a device: with no body, the device making the call. An owner may register a reader for
+another member's device, so messages are kept for it from that moment
+([sync-protocol.md](sync-protocol.md#removing-a-member-r116f)), with the body `{"accountId", "deviceId"}` (a
+device signed into an account with a grant here) or `{"keyHash"}` (a viewer's device key with a grant here).
+`403` for a non-owner registering for someone else; `409` if that device has no access to the mailbox. A
+device's readers are deleted when it signs out or is signed out, and its key's when the key is forgotten.
 
 ### `DELETE /v2/mailboxes/{mailbox}/readers/{reader}` (owner, writer, reader)
 
-The reader leaves. Messages only it was waiting for are deleted. `204 No Content`. A device's readers are
-also deleted when it is signed out.
+The reader leaves. Messages only it was waiting for are deleted. `204 No Content`.
 
 ### `POST /v2/mailboxes/{mailbox}/messages`: send (owner, writer, sender)
 
@@ -569,6 +576,25 @@ A signed-in browser holds a session cookie, `__Host-rockgel_session`: `Secure`, 
 `SameSite=Strict`, ending after 30 minutes without use or 12 hours after sign-in. The server keeps only its
 hash. It is the only cookie, and it isn't used for anything else.
 
+### The portal's own calls
+
+The pages call these with the session cookie. They are part of the portal, not of the API the apps use.
+
+| Call | Does |
+|---|---|
+| `POST /account/session` | Body `{"username", "loginKey" or "recoveryLoginKey"}`. `201` with the cookie; `202` with `{"approval", "code", "expiresAt"}` when approval is on; `401` as for a device |
+| `GET /account/session/{approval}` | `202` while waiting; `201` with the cookie once approved; `410` if declined or expired |
+| `DELETE /account/session` | Signs the browser out |
+| `GET /account/api/account` | As `GET /v2/account`, with no device marked current |
+| `GET /account/api/teams` | `{"teams": [{"yourRole", "members": [{"username", "role"}], "viewers", "vendors", "lastUsed", "bytes"}], "vendorShares": [{"sharedBy", "lastUsed", "bytes"}]}` |
+| `DELETE /account/api/devices/{id}` | Signs out a device |
+| `DELETE /account/api/backups` | Deletes the account's backups |
+| `DELETE /account/api/teams` | Deletes the team's data (partners only, else `403`) |
+| `DELETE /account/api/account` | Deletes the account |
+
+Each `DELETE` under `/account/api` takes `{"currentLoginKey"}` and answers `204`, `401` for a wrong password or
+an ended session, or `403` without the `Rockgel-Portal: 1` header.
+
 ### Deleting
 
 Each choice asks for the password again in the page, which sends the login key:
@@ -591,5 +617,7 @@ on another site can't add.
 
 ## Checks against SRS Table 4.7
 
-`scripts/api-check.sh` sends each request in Table 4.7 with curl to a running server and prints the answers.
-The same cases run as automated tests in `internal/server/api_test.go`.
+`scripts/api-check.sh` (which runs the Go program `cmd/api-check`) sends each request in Table 4.7 to a running
+server and checks the answers. It makes a few throwaway accounts and deletes them at the end; run it at most
+once an hour from one address, since one row checks the limit of 5 new accounts an hour. The same cases run as
+automated tests in `internal/server/api_test.go` and `internal/server/portal_test.go`.

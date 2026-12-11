@@ -14,9 +14,10 @@ import (
 
 // Invites (SRS R11.2b–d, R11.8a): create, request, approve, decline, cancel.
 //
-// The invite link carries a one-time secret S that the server never sees (R11.6d). Both phones derive an
-// invite token T from S; the server stores only SHA-256(T). The joining phone has no access key yet, so for
-// its two calls T itself is the credential. The join request and the approval are encrypted with keys from
+// The invite link carries a one-time secret S that the server never sees (R11.6d). Both devices derive an
+// invite token T from S; the server stores only SHA-256(T). Invites are made by a device signed into an
+// account. The joining device may have no access to the team yet, so for its calls T itself is the
+// credential. The join request and the approval are encrypted with keys from
 // S, and nothing is shared until the inviter approves (R11.2d, R11.6g).
 //
 // An unknown, used, declined, cancelled or expired token all answer 410 Gone, so the server says nothing
@@ -77,7 +78,7 @@ func (s *Server) liveInvite(ctx context.Context, tx pgx.Tx, tokenHash []byte) (*
 // inviterInvite returns the invite if key is the one that created it: only the inviter's phone can see a
 // join request or answer it (R11.2d).
 func (s *Server) inviterInvite(ctx context.Context, tx pgx.Tx, tokenHash, key []byte) (*invite, error) {
-	if err := s.requireKey(ctx, tx, key, kindSync); err != nil {
+	if _, err := s.requireAccount(ctx, tx, key); err != nil {
 		return nil, err
 	}
 	inv, err := s.liveInvite(ctx, tx, tokenHash)
@@ -136,7 +137,7 @@ func (s *Server) createInvite(w http.ResponseWriter, r *http.Request) error {
 	expires := s.now().Add(InviteTTL)
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
-		if err := s.requireKey(ctx, tx, key, kindSync); err != nil {
+		if _, err := s.requireAccount(ctx, tx, key); err != nil {
 			return err
 		}
 		n, err := exec(ctx, tx, `

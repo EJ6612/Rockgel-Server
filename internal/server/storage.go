@@ -9,12 +9,11 @@ import (
 	"time"
 )
 
-// A cap on the data the server stores, so a full disk can't stop PostgreSQL. Without accounts (R11.7f),
-// anyone can make new access keys, so the per-key rate limit alone can't stop one client from filling
-// the disk with backups or messages. Past the cap, new data is refused with 507; reading, deleting and the
+// A cap on the data the server stores, so a full disk can't stop PostgreSQL. The per-key rate limit and
+// the limits on new accounts alone can't stop clients from filling the disk with backups or messages. Past the cap, new data is refused with 507; reading, deleting and the
 // hourly clean-up go on as normal, and new data is accepted again once space is freed.
 //
-// What counts is the data itself: backups, messages, and invite requests and approvals. Each request is
+// What counts is the data itself: backups, messages, keyrings, and invite requests and approvals. Each request is
 // counted as it is accepted, and the total is measured from the database again every minute, which
 // takes in deletions, the clean-up and uploads that failed.
 
@@ -46,6 +45,7 @@ func (s *Server) reserveStorage(ctx context.Context, size int64) error {
 		if err := s.pool.QueryRow(ctx, `
 			SELECT (SELECT coalesce(sum(size_bytes), 0) FROM backups)
 			     + (SELECT coalesce(sum(octet_length(body)), 0) FROM messages)
+			     + (SELECT coalesce(sum(octet_length(keyring)), 0) FROM accounts)
 			     + (SELECT coalesce(sum(coalesce(octet_length(join_request), 0) + coalesce(octet_length(approval), 0)), 0)
 			        FROM invites)`).Scan(&used); err != nil {
 			return err
