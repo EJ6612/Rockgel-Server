@@ -186,7 +186,9 @@ backup key keeps its 3 newest backups (R11.9a). Assuming the partners and the co
 | 32 MiB (the maximum, e.g. with photos) | about 450 MB | about 40 |
 
 So without photos the CPU, at about 8,000 weddings, is the limit before the disk; with large backups, the
-disk is. Backup sizes here are estimated from the data model, not measured: check the size of a real
+disk is. The server never lets the disk fill: past 10 GB of data on the 1 GB settings (25 GB on the 2 GB
+settings; `ROCKGEL_MAX_STORAGE_MB` in `.env` changes it), new uploads are refused with `507` until the
+clean-up or deletions free space, while everything already stored can still be read. Backup sizes here are estimated from the data model, not measured: check the size of a real
 backup to refine them. A 2 GB server has more memory for PostgreSQL's cache but the same CPU and a larger
 disk (50 GB on Linode at the time of writing), so it holds about twice as many backups.
 
@@ -207,7 +209,7 @@ scripts/api-check.sh https://<your domain>
 
 ## Development
 
-Requires [Go](https://go.dev/dl/) 1.25 or later. The server uses Go's standard library for HTTP and
+Requires [Go](https://go.dev/dl/) 1.26 or later. The server uses Go's standard library for HTTP and
 [pgx](https://github.com/jackc/pgx) for PostgreSQL; that is its only outside dependency, with no analytics,
 error tracking, CDN or push service (T-R11b step 18). List the full set with `go list -m all`.
 

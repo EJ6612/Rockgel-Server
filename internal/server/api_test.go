@@ -4,6 +4,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"reflect"
@@ -219,7 +220,50 @@ func TestInviteFlow(t *testing.T) {
 	if !bytes.Equal(answer.body, welcome) {
 		t.Fatal("welcome differs")
 	}
+	expect(t, 204, e.do("DELETE", "/v1/invites/"+tok+"/response", "", nil)) // the joiner has it: used
 	expect(t, 410, e.do("GET", "/v1/invites/"+tok+"/response", "", nil))
+	if e.count("invites") != 0 {
+		t.Fatal("a used invite was kept")
+	}
+}
+
+// Each invite step can be repeated when its answer is lost, without letting the invite work twice.
+func TestInviteRetries(t *testing.T) {
+	e := newEnv(t, 0)
+	partner := newKey()
+	e.do("PUT", "/v1/mailboxes/"+newID(), partner, nil)
+	tok := newID()
+	e.do("POST", "/v1/invites", partner, `{"token":"`+tok+`"}`)
+	path := "/v1/invites/" + tok
+
+	joinRequest := randomBytes(100)
+	expect(t, 202, e.do("POST", path+"/request", "", joinRequest))
+	expect(t, 202, e.do("POST", path+"/request", "", joinRequest)) // the same request again
+	expect(t, 410, e.do("POST", path+"/request", "", randomBytes(100)))
+	expect(t, 409, e.do("DELETE", path+"/response", "", nil)) // nothing to confirm yet
+
+	welcome := randomBytes(300)
+	expect(t, 204, e.do("POST", path+"/approve", partner, welcome))
+	expect(t, 204, e.do("POST", path+"/approve", partner, welcome)) // the same approval again
+	expect(t, 409, e.do("POST", path+"/approve", partner, randomBytes(300)))
+	expect(t, 410, e.do("POST", path+"/request", "", joinRequest)) // answered: requests are over
+
+	// The first answer is lost; the joiner asks again and gets the same approval.
+	expect(t, 200, e.do("GET", path+"/response", "", nil))
+	e.clock.Advance(ApprovalPickupTime - time.Second)
+	if again := e.do("GET", path+"/response", "", nil); again.status != 200 || !bytes.Equal(again.body, welcome) {
+		t.Fatalf("second collection: %d", again.status)
+	}
+	// A phone that never confirms: the approval goes an hour after it was first collected.
+	e.clock.Advance(time.Second)
+	expect(t, 410, e.do("GET", path+"/response", "", nil))
+	expect(t, 410, e.do("DELETE", path+"/response", "", nil))
+	if _, err := Cleanup(context.Background(), e.pool, e.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if e.count("invites") != 0 {
+		t.Fatal("the clean-up kept a collected approval past the hour")
+	}
 }
 
 func TestDeclinedAndCancelledInvitesEnd(t *testing.T) {

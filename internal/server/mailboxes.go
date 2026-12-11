@@ -356,6 +356,9 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxMessageBytes)); err != nil {
+		return err
+	}
 	body, err := readBody(w, r, MaxMessageBytes)
 	if err != nil {
 		return err

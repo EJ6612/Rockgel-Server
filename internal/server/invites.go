@@ -22,6 +22,10 @@ import (
 // An unknown, used, declined, cancelled or expired token all answer 410 Gone, so the server says nothing
 // about which invites ever existed (Table 4.7, "Request an invite that was already used, or is over 72
 // hours old").
+//
+// Each step can be repeated safely when its answer is lost on the way: sending the same join request or
+// approval again gets the same answer, and the joiner can collect the approval again until it confirms
+// that it has it. A different request or approval is still refused, so an invite works only once.
 
 // Request and response bodies (docs/cloud-api.md).
 type createInviteRequest struct {
@@ -46,21 +50,25 @@ type invite struct {
 	expiresAt   time.Time
 	joinRequest []byte
 	approval    []byte
+	deliveredAt *time.Time // when the approval was first sent to the joiner
 }
 
-// liveInvite locks and returns the invite, or nil if it doesn't exist or has expired.
+// liveInvite locks and returns the invite, or nil if it doesn't exist, has expired, or its approval was
+// collected over an hour ago (the clean-up deletes those rows within the hour).
 func (s *Server) liveInvite(ctx context.Context, tx pgx.Tx, tokenHash []byte) (*invite, error) {
 	var inv invite
-	err := tx.QueryRow(ctx,
-		"SELECT creator_key_hash, state, expires_at, join_request, approval FROM invites WHERE token_hash = $1 FOR UPDATE",
-		tokenHash).Scan(&inv.creator, &inv.state, &inv.expiresAt, &inv.joinRequest, &inv.approval)
+	err := tx.QueryRow(ctx, `
+		SELECT creator_key_hash, state, expires_at, join_request, approval, delivered_at
+		FROM invites WHERE token_hash = $1 FOR UPDATE`,
+		tokenHash).Scan(&inv.creator, &inv.state, &inv.expiresAt, &inv.joinRequest, &inv.approval, &inv.deliveredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !inv.expiresAt.After(s.now()) {
+	now := s.now()
+	if !inv.expiresAt.After(now) || inv.deliveredAt != nil && !inv.deliveredAt.Add(ApprovalPickupTime).After(now) {
 		return nil, nil
 	}
 	return &inv, nil
@@ -147,10 +155,13 @@ func (s *Server) createInvite(w http.ResponseWriter, r *http.Request) error {
 }
 
 // requestInvite: the joiner sends their encrypted join request (name and role, R11.2d). An invite takes one
-// request only (R11.2b: it works once).
+// request only (R11.2b: it works once); sending the same request again gets 202 again.
 func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
 	tokenHash, err := s.joinerToken(r)
 	if err != nil {
+		return err
+	}
+	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxInviteBlobBytes)); err != nil {
 		return err
 	}
 	body, err := readBody(w, r, MaxInviteBlobBytes)
@@ -165,11 +176,17 @@ func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if inv == nil || inv.state != "open" {
+		switch {
+		case inv == nil:
 			return errGone()
+		case inv.state == "open":
+			_, err = exec(r.Context(), tx, "UPDATE invites SET state = 'requested', join_request = $1 WHERE token_hash = $2", body, tokenHash)
+			return err
+		case inv.state == "requested" && bytes.Equal(inv.joinRequest, body):
+			return nil // a retry of the request already stored
+		default:
+			return errGone() // someone else's request is in, or it has been answered
 		}
-		_, err = exec(r.Context(), tx, "UPDATE invites SET state = 'requested', join_request = $1 WHERE token_hash = $2", body, tokenHash)
-		return err
 	})
 	if err != nil {
 		return err
@@ -179,7 +196,8 @@ func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
 }
 
 // inviteResponse: the joiner waits for the inviter. 202 while waiting; 200 with the encrypted approval,
-// once, after which the invite is deleted (R11.9c); 410 if it was declined, cancelled or has expired.
+// as often as asked until the joiner confirms it (confirmResponse) or an hour has passed; 410 if it was
+// declined, cancelled or has expired.
 func (s *Server) inviteResponse(w http.ResponseWriter, r *http.Request) error {
 	tokenHash, err := s.joinerToken(r)
 	if err != nil {
@@ -200,7 +218,10 @@ func (s *Server) inviteResponse(w http.ResponseWriter, r *http.Request) error {
 			return nil
 		}
 		approval = inv.approval
-		_, err = exec(r.Context(), tx, "DELETE FROM invites WHERE token_hash = $1", tokenHash) // used: R11.9c
+		if inv.deliveredAt != nil {
+			return nil
+		}
+		_, err = exec(r.Context(), tx, "UPDATE invites SET delivered_at = $1 WHERE token_hash = $2", s.now(), tokenHash)
 		return err
 	})
 	if err != nil {
@@ -212,6 +233,34 @@ func (s *Server) inviteResponse(w http.ResponseWriter, r *http.Request) error {
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, _ = w.Write(approval)
+	return nil
+}
+
+// confirmResponse: the joiner's phone has stored the approval, so the invite is used and is deleted
+// (R11.9c). 409 before an approval; 410 if it is already gone, which a retry can take as done.
+func (s *Server) confirmResponse(w http.ResponseWriter, r *http.Request) error {
+	tokenHash, err := s.joinerToken(r)
+	if err != nil {
+		return err
+	}
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		inv, err := s.liveInvite(r.Context(), tx, tokenHash)
+		if err != nil {
+			return err
+		}
+		if inv == nil {
+			return errGone()
+		}
+		if inv.state != "approved" {
+			return errConflict("this invite has not been approved")
+		}
+		_, err = exec(r.Context(), tx, "DELETE FROM invites WHERE token_hash = $1", tokenHash)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
@@ -240,10 +289,14 @@ func (s *Server) inviteStatus(w http.ResponseWriter, r *http.Request) error {
 }
 
 // approveInvite stores the encrypted approval for the joiner: the group secret, the roster and the
-// server's address (R11.2d, R11.6b, R11.11d). Nothing is shared with the joiner before this.
+// server's address (R11.2d, R11.6b, R11.11d). Nothing is shared with the joiner before this. Sending the
+// same approval again gets 204 again.
 func (s *Server) approveInvite(w http.ResponseWriter, r *http.Request) error {
 	key, tokenHash, err := s.inviterCall(r)
 	if err != nil {
+		return err
+	}
+	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxInviteBlobBytes)); err != nil {
 		return err
 	}
 	body, err := readBody(w, r, MaxInviteBlobBytes)
@@ -258,11 +311,17 @@ func (s *Server) approveInvite(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if inv.state != "requested" {
+		switch {
+		case inv.state == "requested":
+			_, err = exec(r.Context(), tx, "UPDATE invites SET state = 'approved', approval = $1 WHERE token_hash = $2", body, tokenHash)
+			return err
+		case inv.state == "approved" && bytes.Equal(inv.approval, body):
+			return nil // a retry of the approval already stored
+		case inv.state == "approved":
+			return errConflict("this invite has already been approved")
+		default:
 			return errConflict("nobody has asked to join with this invite yet")
 		}
-		_, err = exec(r.Context(), tx, "UPDATE invites SET state = 'approved', approval = $1 WHERE token_hash = $2", body, tokenHash)
-		return err
 	})
 	if err != nil {
 		return err

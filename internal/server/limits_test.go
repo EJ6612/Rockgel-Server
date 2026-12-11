@@ -142,3 +142,19 @@ func TestChunkedMessageOverLimit(t *testing.T) {
 type zeros struct{}
 
 func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+// Past the storage cap, new data gets 507 while reading and deleting still work; once space is freed and
+// the total is measured again, new data is accepted.
+func TestStorageCap(t *testing.T) {
+	e := newEnvWith(t, 0, Config{MaxBackupTransfers: 4, MaxStorageMB: 1})
+	key, partner, mailbox := newKey(), newKey(), newID()
+	expect(t, 201, e.upload(key, randomBytes(600<<10)))
+	expect(t, 507, e.upload(key, randomBytes(600<<10)))
+	expect(t, 201, e.do("PUT", "/v1/mailboxes/"+mailbox, partner, nil))
+	expect(t, 507, e.send(partner, mailbox, randomBytes(600<<10)))
+	expect(t, 201, e.send(partner, mailbox, randomBytes(1000))) // small things still fit
+	expect(t, 200, e.do("GET", "/v1/backups", key, nil))
+	expect(t, 204, e.do("DELETE", "/v1/backups", key, nil))
+	e.clock.Advance(storageRemeasure)
+	expect(t, 201, e.upload(key, randomBytes(600<<10)))
+}

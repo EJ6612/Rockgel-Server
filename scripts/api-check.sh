@@ -32,6 +32,7 @@ upload() { status POST /v1/backups "$1" -H 'Rockgel-Backup-Format: 1' -H 'Conten
 
 echo "Rockgel API check against $BASE"
 head -c 1000 /dev/urandom > "$TMP/small"
+head -c 1000 /dev/urandom > "$TMP/other"
 
 check "List backups with no access key" 401 "$(status GET /v1/backups "")"
 check "List backups with a wrong access key" 401 "$(status GET /v1/backups "$(rand 32)")"
@@ -86,7 +87,21 @@ check "Fetch a mailbox with the old key after a member is removed" 401 "$(status
 T1="$(rand 32)"; T2="$(rand 32)"
 status POST /v1/invites "$PARTNER" "${J[@]}" -d "{\"token\":\"$T1\"}" > /dev/null
 status POST "/v1/invites/$T1/request" "" --data-binary "@$TMP/small" > /dev/null
-check "Request an invite that was already used" 410 "$(status POST "/v1/invites/$T1/request" "" --data-binary "@$TMP/small")"
+# Someone else using the link afterwards (repeating the same request is a safe retry, and gets 202).
+check "Request an invite that was already used" 410 "$(status POST "/v1/invites/$T1/request" "" --data-binary "@$TMP/other")"
+# A step repeated with the same bytes, as a phone does when an answer is lost, gets the same answer.
+T3="$(rand 32)"
+status POST /v1/invites "$PARTNER" "${J[@]}" -d "{\"token\":\"$T3\"}" > /dev/null
+codes=""
+for step in request request approve approve; do
+  if [[ $step == request ]]; then codes+="$(status POST "/v1/invites/$T3/request" "" --data-binary "@$TMP/small") "
+  else codes+="$(status POST "/v1/invites/$T3/approve" "$PARTNER" --data-binary "@$TMP/other") "; fi
+done
+codes+="$(status GET "/v1/invites/$T3/response" "") "; cp "$TMP/body" "$TMP/welcome"
+codes+="$(status GET "/v1/invites/$T3/response" "")"
+cmp -s "$TMP/welcome" "$TMP/other" && cmp -s "$TMP/body" "$TMP/other" && same=ok || same="(welcome differs)"
+status DELETE "/v1/invites/$T3/response" "" > /dev/null
+check "Repeat a join request, approval and collection (same bytes)" "202 202 204 204 200 200" "$codes" "$same"
 check "Request an invite that doesn't exist or has expired" 410 "$(status POST "/v1/invites/$T2/request" "" --data-binary "@$TMP/small")"
 
 # Plain HTTP: the connection must be closed with nothing returned.

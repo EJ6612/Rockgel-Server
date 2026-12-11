@@ -69,6 +69,12 @@ type testEnv struct {
 // newEnv starts a server on a fresh database with a test clock and (by default) a generous rate limit.
 func newEnv(t *testing.T, requestsPerMinute int) *testEnv {
 	t.Helper()
+	return newEnvWith(t, requestsPerMinute, Config{MaxBackupTransfers: 4})
+}
+
+// newEnvWith is newEnv with other settings.
+func newEnvWith(t *testing.T, requestsPerMinute int, cfg Config) *testEnv {
+	t.Helper()
 	p := testPool(t)
 	if _, err := p.Exec(context.Background(),
 		"TRUNCATE invites, messages, mailbox_readers, mailbox_grants, mailboxes, backups, access_keys; "+
@@ -80,7 +86,7 @@ func newEnv(t *testing.T, requestsPerMinute int) *testEnv {
 		requestsPerMinute = 100_000
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s := New(p, Config{MaxBackupTransfers: 4}, clock.Now, NewRateLimiter(requestsPerMinute, clock.Now), log)
+	s := New(p, cfg, clock.Now, NewRateLimiter(requestsPerMinute, clock.Now), log)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 	return &testEnv{t: t, url: ts.URL, clock: clock, pool: p}

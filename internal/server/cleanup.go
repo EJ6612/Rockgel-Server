@@ -29,8 +29,10 @@ func Cleanup(ctx context.Context, pool *pgxpool.Pool, now time.Time) (CleanupRep
 	idleCutoff := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		var err error
-		// R11.9c: invites live 72 hours at most (used, declined and cancelled ones are deleted at once).
-		if rep.Invites, err = exec(ctx, tx, "DELETE FROM invites WHERE expires_at <= $1", now); err != nil {
+		// R11.9c: invites live 72 hours at most, and an approval an hour after it was first collected
+		// (confirmed, declined and cancelled ones are deleted at once).
+		if rep.Invites, err = exec(ctx, tx, "DELETE FROM invites WHERE expires_at <= $1 OR delivered_at <= $2",
+			now, now.Add(-ApprovalPickupTime)); err != nil {
 			return err
 		}
 		// R11.9b: messages live 30 days at most (acknowledged ones are deleted at once).

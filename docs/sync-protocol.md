@@ -218,8 +218,13 @@ keeps the view with the largest stamp.
    or the new `V` with the couple's names and wedding date (vendor).
 10. The inviter sends a `roster` message adding the member. For a vendor, it sends a first `vendor-view`. For
     anyone else, it sends a `snapshot` to the joiner's inbox so they don't have to wait for history.
-11. The joiner collects the welcome with `GET /v1/invites/{T}/response`, registers a reader id on its
-    mailbox, and syncs.
+11. The joiner collects the welcome with `GET /v1/invites/{T}/response` and stores it, then confirms with
+    `DELETE /v1/invites/{T}/response`, which deletes the invite. It registers a reader id on its mailbox
+    and syncs.
+
+If a call in steps 6–11 gets no answer, the phone repeats it with exactly the same bytes, which is safe
+([cloud-api.md](cloud-api.md#invites), "Retrying"): it keeps the request and the sealed welcome until the invite is done. A
+`410` on a repeated confirmation means the first one arrived.
 
 ## Removing a member (R11.6f)
 
@@ -260,16 +265,17 @@ their phone (R11.3e). A vendor can't send, so partners see "Linked" until they u
 ## Sync ends after the wedding
 
 Online sync is for planning and running the wedding, so it stops on its own afterwards. Every phone in the
-group, including viewers' and vendors', stops syncing at the end of the 14th day after the wedding date, in
-the phone's local time. For a wedding on Saturday 17 April 2027, the last day of syncing is Saturday 1 May.
+group, including viewers' and vendors', stops syncing at the end of the 15th day after the wedding date, in
+the phone's local time. For a wedding on Saturday 17 April 2027, the last day of syncing is Sunday 2 May.
 Every phone has the wedding date (it is synced, R11.4e; vendors get it in their view, R11.3b), so all of them
 work out the same end date without asking the server. The server never knows the wedding date.
 
 ### Reminders
 
-Partners' and the coordinator's phones remind their users with a notification 14, 7, 3, 1 and 0 days before
-syncing stops: on the wedding day, then 7, 11, 13 and 14 days after it. The notifications are scheduled on the
-phone, like reminders (R9), not pushed by the server (R11.4c). A phone shows them only while online sync is
+Partners' and the coordinator's phones remind their users with a notification when 14, 7, 3, 1 and 0 days of
+syncing are left: on the 1st, 8th, 12th, 14th and 15th days after the wedding. The first, the day after the
+wedding, says "14 days left"; the last says syncing stops at the end of the day. The notifications are
+scheduled on the phone, like reminders (R9), not pushed by the server (R11.4c). A phone shows them only while online sync is
 on there. Viewers and vendors get no reminders; their phones simply stop syncing on the same day.
 
 The reminder says when syncing stops and, on partners' phones, offers **Keep syncing 30 more days**. The same
@@ -278,9 +284,9 @@ choice is on the Sharing screen until syncing stops.
 ### Keeping sync on for 30 more days
 
 Only a partner can extend sync. Their phone sends a signed `sync-extend` message on the group mailbox; every
-phone applies it only if a partner signed it (R11.6e). The end date moves 30 days later, to the end of the 44th
-day after the wedding, and the reminders start again for the new date: 14, 7, 3, 1 and 0 days before it. Sync
-can be extended once. If the wedding date changes, the end date moves with it, extended or not.
+phone applies it only if a partner signed it (R11.6e). The end date moves 30 days later, to the end of the 45th
+day after the wedding, and the reminders start again for the new date, when 14, 7, 3, 1 and 0 days are left.
+Sync can be extended once. If the wedding date changes, the end date moves with it, extended or not.
 
 ### When syncing stops
 

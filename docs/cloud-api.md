@@ -61,6 +61,7 @@ it.
 | Join request or approval size | 64 KiB | `413 Content Too Large` |
 | Backups kept per key | 3 newest | Older ones are deleted on upload |
 | Messages per fetch | 100, and about 1 MiB (always at least one message) | `more: true` in the answer |
+| Data stored on the whole server | Set by whoever runs it (`ROCKGEL_MAX_STORAGE_MB`), so the disk never fills | `507 Insufficient Storage` on uploads, sends and invite requests or approvals; reading and deleting still work |
 | Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a backup | The connection is closed |
 
 ## Data kept, and for how long (R11.9)
@@ -70,7 +71,7 @@ it.
 | Backups | All but the 3 newest per key; all of them when the key is unused for 6 months |
 | Mailboxes, their grants and readers | When deleted by an owner, or unused for 6 months |
 | Messages | When every registered reader has acknowledged them, or after 30 days |
-| Invites | When used, declined or cancelled, or 72 hours after creation |
+| Invites | When the joiner confirms the welcome, when declined or cancelled, an hour after the welcome was first collected, or 72 hours after creation |
 | Access keys | When unused for 6 months; sync keys also when they open no mailbox |
 
 "Used" means any request with that key or on that mailbox. The server records only the day of last use.
@@ -89,7 +90,7 @@ answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` 
 {
   "service": "rockgel-server",
   "apiVersion": 1,
-  "serverVersion": "0.2.16",
+  "serverVersion": "0.2.22",
   "maxBackupBytes": 33554432,
   "maxMessageBytes": 4194304,
   "backupsKept": 3,
@@ -115,6 +116,7 @@ first upload.
 | `401` | No key, or a malformed one |
 | `403` | The key is a sync key |
 | `413` | Over 32 MiB |
+| `507` | The server is full (see Limits); try again later |
 
 ### `GET /v1/backups`: list
 
@@ -223,6 +225,10 @@ comparing the 6-digit code (R11.2d).
 An unknown, used, declined, cancelled or expired token gets **`410 Gone`** in every case, so the server
 reveals nothing about which invites exist.
 
+**Retrying.** If no answer arrives (the connection dropped), repeat the call with exactly the same body: a
+repeated join request, approval or collection gets the same answer as the first. A different join request
+or approval is refused, so an invite still works only once.
+
 ### `POST /v1/invites`: create (inviter, sync key)
 
 Body: `{"token": "<T>"}`. The invite expires in 72 hours. `201 Created` with `{"expiresAt"}`; `409` if the
@@ -230,7 +236,8 @@ token is already in use.
 
 ### `POST /v1/invites/{token}/request`: ask to join (joiner, no key)
 
-Body: the encrypted join request, up to 64 KiB. Works once. `202 Accepted`, or `410`.
+Body: the encrypted join request, up to 64 KiB. Works once: `202 Accepted`, and `202` again for the same
+bytes; `410` for a different request, or once the inviter has answered.
 
 ### `GET /v1/invites/{token}`: check for a request (inviter)
 
@@ -240,8 +247,8 @@ another key, `410` if gone.
 
 ### `POST /v1/invites/{token}/approve`: approve (inviter)
 
-Body: the encrypted welcome for the joiner, up to 64 KiB. `204 No Content`; `409` if nobody has asked to join
-yet.
+Body: the encrypted welcome for the joiner, up to 64 KiB. `204 No Content`, and `204` again for the same
+bytes; `409` if nobody has asked to join yet, or if a different welcome was already sent.
 
 ### `POST /v1/invites/{token}/decline` and `DELETE /v1/invites/{token}`: decline or cancel (inviter)
 
@@ -250,8 +257,14 @@ Both end the invite at once. `204 No Content`.
 ### `GET /v1/invites/{token}/response`: wait for the answer (joiner, no key)
 
 `202 Accepted` with `{"state": "open" | "requested"}` while waiting; `200 OK` with the encrypted welcome as
-`application/octet-stream`, after which the invite is deleted; `410` if declined, cancelled, expired or
-already collected.
+`application/octet-stream`; `410` if declined, cancelled, expired or already confirmed. The welcome can be
+collected again until the joiner confirms it, or for one hour after it was first collected.
+
+### `DELETE /v1/invites/{token}/response`: confirm the welcome arrived (joiner, no key)
+
+Send once the welcome is stored on the phone. The invite is used and is deleted at once (R11.9c).
+`204 No Content`; `409` if the invite hasn't been approved; `410` if it is already gone, which a repeated
+confirmation can take as done.
 
 ---
 
