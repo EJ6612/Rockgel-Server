@@ -163,7 +163,7 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 These are estimates, for a 1 GB Linode (one shared CPU core, 25 GB of disk, about 18 GB of it free for data).
 They assume a typical group of 13 phones (2 partners, a Day-of Coordinator, 4 viewers and 6 vendors) and
-leave out photos (SRS S8). Data unused for 6 months is deleted (R11.9d), so they count weddings that are
+leave out photos (SRS S4). Data unused for 6 months is deleted (R11.9d), so they count weddings that are
 being planned or have just happened.
 
 **Requests.** With the 1 GB settings limited to one CPU core, the server answered about 1,300 sync requests
@@ -216,7 +216,7 @@ error tracking, CDN or push service (T-R11b step 18). List the full set with `go
 | Path | What |
 |---|---|
 | `cmd/rockgel-server/` | The program: `serve`, `migrate`, `cleanup` |
-| `internal/server/` | The API: backups, mailboxes, invites, info |
+| `internal/server/` | The API: backups, mailboxes, invites, info; and the invite page (`/join`, `joinpage/`) |
 | `internal/server/cleanup.go` | Deleting data past its limits (R11.9) |
 | `internal/server/migrations/` | Database schema |
 | `internal/server/api_test.go` | Tests, including each row of SRS Table 4.7 |
