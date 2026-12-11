@@ -103,7 +103,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg server.Config, pool *pgxpo
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// net/http's own error messages can include the connecting address; drop them (R11.9e).
-		ErrorLog: slog.NewLogLogger(discardHandler{}, slog.LevelError),
+		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
 	}
 
 	go func() { // hourly clean-up (R11.9)
@@ -138,18 +138,11 @@ func serve(ctx context.Context, log *slog.Logger, cfg server.Config, pool *pgxpo
 		memLimit = fmt.Sprintf("%d MiB", l>>20)
 	}
 	log.Info("Rockgel server listening", "version", server.Version, "addr", cfg.Addr,
-		"memoryLimit", memLimit, "dbConnections", cfg.DBPoolSize, "backupTransfers", cfg.MaxBackupTransfers)
+		"memoryLimit", memLimit, "dbConnections", cfg.DBPoolSize, "backupTransfers", cfg.MaxBackupTransfers,
+		"storageLimitMB", cfg.MaxStorageMB)
 	if err := httpServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	<-stopped // ListenAndServe returns as soon as shutdown starts; wait for the requests in progress
 	return nil
 }
-
-// discardHandler drops every log record.
-type discardHandler struct{}
-
-func (discardHandler) Enabled(context.Context, slog.Level) bool  { return false }
-func (discardHandler) Handle(context.Context, slog.Record) error { return nil }
-func (d discardHandler) WithAttrs([]slog.Attr) slog.Handler      { return d }
-func (d discardHandler) WithGroup(string) slog.Handler           { return d }
