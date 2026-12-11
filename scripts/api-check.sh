@@ -5,6 +5,7 @@
 #
 #   scripts/api-check.sh https://rockgel.example.org
 #   CURL_OPTS="--cacert caddy-root.crt" scripts/api-check.sh https://192.168.1.20   # local test server
+# Runs with the bash 3.2 and BSD tools that come with macOS, as well as on Linux.
 set -uo pipefail
 BASE="${1:?usage: api-check.sh https://<server>}"
 BASE="${BASE%/}"
@@ -15,12 +16,13 @@ PASS=0; FAIL=0
 
 b64url() { base64 | tr '+/' '-_' | tr -d '=\n'; }
 rand() { head -c "$1" /dev/urandom | b64url; }
-sha() { printf '%s' "$1" | tr -- '-_' '+/' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | base64 -d | openssl dgst -sha256 -binary | b64url; }
+sha() { printf '%s' "$1" | tr -- '-_' '+/' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | base64 --decode | openssl dgst -sha256 -binary | b64url; }
 # status METHOD PATH [KEY] [curl args...]: prints the HTTP status only
 status() {
   local m="$1" p="$2" k="${3:-}"; shift 3 2>/dev/null || shift $#
   local auth=(); [[ -n "$k" ]] && auth=(-H "Authorization: Bearer $k")
-  curl -s "${OPTS[@]}" -o "$TMP/body" -w '%{http_code}' -X "$m" "${auth[@]}" "$@" "$BASE$p"
+  # ${a[@]+"${a[@]}"} turns an empty list into nothing; bash 3.2 (macOS) calls a plain "${a[@]}" unbound.
+  curl -s ${OPTS[@]+"${OPTS[@]}"} -o "$TMP/body" -w '%{http_code}' -X "$m" ${auth[@]+"${auth[@]}"} "$@" "$BASE$p"
 }
 check() { # check "description" expected actual [extra condition result]
   if [[ "$3" == "$2" && "${4:-ok}" == "ok" ]]; then PASS=$((PASS+1)); printf '  ok    %-58s %s\n' "$1" "$3"
