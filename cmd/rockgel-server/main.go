@@ -34,10 +34,39 @@ func main() {
 	}
 }
 
+const usage = "usage: rockgel-server [serve | migrate | cleanup [-now <RFC 3339 time>]]"
+
 func run(log *slog.Logger, args []string) error {
+	// Read the command line before touching the database, so a mistake costs nothing.
+	cmd := "serve"
+	if len(args) > 0 {
+		cmd, args = args[0], args[1:]
+	}
+	now := time.Now()
+	switch cmd {
+	case "serve", "migrate":
+		if len(args) > 0 {
+			return errors.New(usage)
+		}
+	case "cleanup":
+		fs := flag.NewFlagSet("cleanup", flag.ContinueOnError)
+		nowText := fs.String("now", "", "run as if it were this time (RFC 3339), e.g. 2028-01-01T00:00:00Z")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if *nowText != "" {
+			t, err := time.Parse(time.RFC3339, *nowText)
+			if err != nil {
+				return fmt.Errorf("-now: %w", err)
+			}
+			now = t
+		}
+	default:
+		return errors.New(usage)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
 	cfg := server.ConfigFromEnv()
 	pool, err := server.Connect(ctx, cfg)
 	if err != nil {
@@ -48,28 +77,11 @@ func run(log *slog.Logger, args []string) error {
 		return fmt.Errorf("migrating the database: %w", err)
 	}
 
-	cmd := "serve"
-	if len(args) > 0 {
-		cmd, args = args[0], args[1:]
-	}
 	switch cmd {
-	case "serve":
-		return serve(ctx, log, cfg, pool)
 	case "migrate":
 		fmt.Println("Database is up to date.")
 		return nil
-	case "cleanup":
-		fs := flag.NewFlagSet("cleanup", flag.ContinueOnError)
-		nowText := fs.String("now", "", "run as if it were this time (RFC 3339), e.g. 2028-01-01T00:00:00Z")
-		if err := fs.Parse(args); err != nil {
-			return err
-		}
-		now := time.Now()
-		if *nowText != "" {
-			if now, err = time.Parse(time.RFC3339, *nowText); err != nil {
-				return fmt.Errorf("-now: %w", err)
-			}
-		}
+	case "cleanup": // T-R11b step 9: run the clean-up as if the clock had moved on
 		rep, err := server.Cleanup(ctx, pool, now)
 		if err != nil {
 			return err
@@ -77,10 +89,12 @@ func run(log *slog.Logger, args []string) error {
 		fmt.Printf("Clean-up as of %s: %s\n", now.UTC().Format(time.RFC3339), rep)
 		return nil
 	default:
-		return errors.New("usage: rockgel-server [serve | migrate | cleanup [-now <RFC 3339 time>]]")
+		return serve(ctx, log, cfg, pool)
 	}
 }
 
+// serve answers the API until SIGINT or SIGTERM (as sent by `docker compose stop`), then finishes the
+// requests in progress, for up to 30 seconds, before returning.
 func serve(ctx context.Context, log *slog.Logger, cfg server.Config, pool *pgxpool.Pool) error {
 	srv := server.New(pool, cfg, time.Now, nil, log)
 	httpServer := &http.Server{
@@ -95,6 +109,9 @@ func serve(ctx context.Context, log *slog.Logger, cfg server.Config, pool *pgxpo
 	go func() { // hourly clean-up (R11.9)
 		for {
 			if rep, err := server.Cleanup(ctx, pool, time.Now()); err != nil {
+				if ctx.Err() != nil {
+					return // shutting down
+				}
 				log.Warn("clean-up failed", "type", fmt.Sprintf("%T", err))
 			} else {
 				log.Info("clean-up", "result", rep.String())
@@ -107,7 +124,9 @@ func serve(ctx context.Context, log *slog.Logger, cfg server.Config, pool *pgxpo
 		}
 	}()
 
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -123,6 +142,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg server.Config, pool *pgxpo
 	if err := httpServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	<-stopped // ListenAndServe returns as soon as shutdown starts; wait for the requests in progress
 	return nil
 }
 

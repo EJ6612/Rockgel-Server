@@ -42,7 +42,9 @@ func Connect(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	return pgxpool.NewWithConfig(ctx, pc)
 }
 
-// Migrate applies the migrations that have not run yet.
+// Migrate applies the migrations that have not run yet, at start-up. The schema holds only what R11.8c
+// allows: hashed keys and encrypted data, no names, email addresses, IP addresses or planning data.
+// Migrations already released are never edited; a change is always a new numbered script.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(7426345)"); err != nil { // one migrator at a time

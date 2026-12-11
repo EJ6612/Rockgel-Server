@@ -60,11 +60,11 @@ func TestRateLimit61st(t *testing.T) {
 	expect(t, 200, e.do("GET", "/v1/backups", key, nil))
 }
 
-func TestSixUploadsKeepFiveNewest(t *testing.T) {
+func TestFourUploadsKeepThreeNewest(t *testing.T) {
 	e := newEnv(t, 0)
 	key := newKey()
 	var ids []string
-	for n := 1; n <= 6; n++ {
+	for n := 1; n <= BackupsKept+1; n++ {
 		e.clock.Advance(24 * time.Hour)
 		ids = append(ids, e.upload(key, []byte{byte(n)}).json(t)["id"].(string))
 	}
@@ -72,7 +72,7 @@ func TestSixUploadsKeepFiveNewest(t *testing.T) {
 	for _, b := range e.do("GET", "/v1/backups", key, nil).json(t)["backups"].([]any) {
 		listed = append(listed, b.(map[string]any)["id"].(string))
 	}
-	want := []string{ids[5], ids[4], ids[3], ids[2], ids[1]}
+	want := []string{ids[3], ids[2], ids[1]}
 	if !reflect.DeepEqual(listed, want) {
 		t.Fatalf("listed %v, want %v", listed, want)
 	}
@@ -329,9 +329,13 @@ func TestCleanup(t *testing.T) {
 	if e.count("messages") != 0 || e.count("backups") != 1 || e.count("mailboxes") != 1 {
 		t.Fatal("after 31 days")
 	}
-	run(13 * 31 * 24 * time.Hour)
+	run(5 * 31 * 24 * time.Hour)
+	if e.count("backups") != 1 || e.count("mailboxes") != 1 {
+		t.Fatal("removed before 6 months unused")
+	}
+	run(7 * 31 * 24 * time.Hour)
 	if e.count("backups") != 0 || e.count("pg_largeobject_metadata") != 0 || e.count("mailboxes") != 0 || e.count("access_keys") != 0 {
-		t.Fatal("after 13 months")
+		t.Fatal("after 7 months")
 	}
 }
 

@@ -16,12 +16,20 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Server answers the Rockgel API.
+// How long a request may take to arrive and to be answered. Without limits, a client that sends or
+// reads very slowly would hold its connection (and for a backup, a transfer slot) for ever.
+const (
+	readTime     = time.Minute      // ordinary requests: their bodies are at most 4 MiB
+	writeTime    = 2 * time.Minute  // ordinary answers
+	transferTime = 15 * time.Minute // a 32 MiB backup over a slow phone connection (about 0.3 Mbit/s)
+)
+
+// Server answers the Rockgel API (SRS R11.8).
 type Server struct {
 	pool      *pgxpool.Pool
 	now       func() time.Time
 	limiter   *RateLimiter
-	transfers chan struct{} // one slot per backup allowed to move through memory at once
+	transfers chan struct{} // one slot per backup allowed to move at once (Config.MaxBackupTransfers)
 	sourceURL string
 	log       *slog.Logger
 }
@@ -43,7 +51,8 @@ func New(pool *pgxpool.Pool, cfg Config, now func() time.Time, limiter *RateLimi
 
 type handler func(w http.ResponseWriter, r *http.Request) error
 
-// Handler routes every request of the API (docs/cloud-api.md).
+// Handler routes every request of the API (docs/cloud-api.md; SRS R11.8a). Backups use backup keys;
+// mailboxes and invites use sync keys (R11.8b).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	route := func(pattern string, h handler) { mux.Handle(pattern, s.wrap(h)) }
@@ -72,34 +81,41 @@ func (s *Server) Handler() http.Handler {
 	route("GET /v1/invites/{token}/response", s.inviteResponse)
 	route("GET /v1/invites/{token}", s.inviteStatus)
 	route("POST /v1/invites/{token}/approve", s.approveInvite)
-	route("POST /v1/invites/{token}/decline", s.declineInvite)
-	route("DELETE /v1/invites/{token}", s.cancelInvite)
+	route("POST /v1/invites/{token}/decline", s.endInvite)
+	route("DELETE /v1/invites/{token}", s.endInvite)
 
 	return s.logRequests(mux)
 }
 
-// wrap turns a handler's error into its response.
+// wrap sets the request's time limits and turns a handler's error into its response. Errors are logged
+// by type only, never by message, because a message could quote request data (R11.9e).
 func (s *Server) wrap(h handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if p := recover(); p != nil {
-				s.log.Error("panic", "type", fmt.Sprintf("%T", p)) // the type only: values could quote data
+				if p == http.ErrAbortHandler { // net/http's own way to drop a connection: let it through
+					panic(p)
+				}
+				s.log.Error("panic", "type", fmt.Sprintf("%T", p))
 				writeJSON(w, http.StatusInternalServerError, errorBody{"internal error"})
 			}
 		}()
+		setDeadlines(w, readTime, writeTime)
 		err := h(w, r)
 		if err == nil {
 			return
 		}
 		var ae *apiError
 		var tooBig *http.MaxBytesError
+		var cut *bodyError
 		switch {
 		case errors.As(err, &ae):
 			writeJSON(w, ae.status, errorBody{ae.msg})
 		case errors.As(err, &tooBig):
 			writeJSON(w, http.StatusRequestEntityTooLarge, errorBody{"body too large"})
-		case errors.Is(err, context.Canceled):
-			// The client went away; nobody to answer.
+		case errors.Is(err, context.Canceled), errors.As(err, &cut):
+			// The client went away or stopped sending; it will not read an answer, but try anyway.
+			writeJSON(w, http.StatusBadRequest, errorBody{"request body was cut short"})
 		default:
 			s.log.Error("request failed", "type", fmt.Sprintf("%T", err))
 			writeJSON(w, http.StatusInternalServerError, errorBody{"internal error"})
@@ -107,6 +123,15 @@ func (s *Server) wrap(h handler) http.Handler {
 	})
 }
 
+// setDeadlines limits how long the rest of the request may take to arrive and its answer to be sent.
+func setDeadlines(w http.ResponseWriter, read, write time.Duration) {
+	rc := http.NewResponseController(w)
+	now := time.Now()
+	_ = rc.SetReadDeadline(now.Add(read)) // errors only mean the connection type can't do it (tests)
+	_ = rc.SetWriteDeadline(now.Add(write))
+}
+
+// statusRecorder remembers the status for the request log.
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
@@ -116,6 +141,9 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
 }
+
+// Unwrap lets http.ResponseController reach the real connection (for setDeadlines).
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 // logRequests logs method, path shape and status only: no IP addresses, no request contents, no ids or
 // tokens (R11.9e). Long path segments (ids, tokens) become `*`.
@@ -143,20 +171,39 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// readBody reads the request body, refusing with 413 past limit bytes. When the client says how big the
-// body is (the apps always do), it is read into a buffer of exactly that size.
+// bodyError marks a failure to read the request body (the client stopped sending or ran out of time),
+// as opposed to a failure on the server's side.
+type bodyError struct{ err error }
+
+func (e *bodyError) Error() string { return "reading the request body: " + e.err.Error() }
+func (e *bodyError) Unwrap() error { return e.err }
+
+// bodyReader passes reads through, keeping any read error as a *bodyError.
+type bodyReader struct {
+	r   io.Reader
+	err error
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && err != io.EOF {
+		b.err = &bodyError{err}
+		return n, b.err
+	}
+	return n, err
+}
+
+// readBody reads the whole request body, refusing with 413 past limit bytes (R11.8d). Memory grows with
+// what actually arrives, not with what the client claims it will send in Content-Length.
 func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, errTooLarge()
 	}
-	if r.ContentLength >= 0 {
-		buf := make([]byte, r.ContentLength)
-		if _, err := io.ReadFull(r.Body, buf); err != nil {
-			return nil, errBadRequest("body shorter than Content-Length")
-		}
-		return buf, nil
+	body, err := io.ReadAll(&bodyReader{r: http.MaxBytesReader(w, r.Body, limit)})
+	if err != nil {
+		return nil, err
 	}
-	return io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	return body, nil
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
@@ -170,14 +217,16 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	return nil
 }
 
-// acquireTransfer waits for a backup slot. Backups are up to 32 MiB and pass through memory on their way
-// to and from the database, so only a few move at once; extra requests wait rather than fail.
-func (s *Server) acquireTransfer(ctx context.Context) (release func(), err error) {
+// acquireTransfer waits for a backup slot, then gives the request longer to finish. Each backup in
+// flight holds a database connection and a chunk buffer, so only a few move at once (Config); extra
+// requests wait rather than fail.
+func (s *Server) acquireTransfer(w http.ResponseWriter, r *http.Request) (release func(), err error) {
 	select {
 	case s.transfers <- struct{}{}:
+		setDeadlines(w, transferTime, transferTime)
 		return func() { <-s.transfers }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
 	}
 }
 

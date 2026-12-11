@@ -7,6 +7,7 @@ import (
 	"net/http"
 )
 
+// infoBody is the answer to GET /v1/info (docs/cloud-api.md).
 type infoBody struct {
 	Service           string `json:"service"`
 	APIVersion        int    `json:"apiVersion"`
@@ -28,6 +29,7 @@ func (s *Server) info(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// root answers a browser opening the server's address, with where to find the source (AGPL section 13).
 func (s *Server) root(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	fmt.Fprintf(w, "Rockgel server. API: /v1/info. Source: %s\n", s.sourceURL)

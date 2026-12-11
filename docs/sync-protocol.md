@@ -131,6 +131,7 @@ the inviting phone before an invite is created, and again by every phone when ap
 | `rekey` | Each remaining member's inbox | A new group secret and epoch (see Removing a member) |
 | `vendor-view` | A vendor mailbox | Everything that vendor may see (R11.3b, R11.3c) |
 | `vendor-rekey` | A vendor mailbox | A new vendor secret, sealed to the vendor's agreement key |
+| `sync-extend` | Group mailbox | A partner's choice to keep syncing 30 more days (see Sync ends after the wedding) |
 
 ### Changes and conflicts
 
@@ -255,6 +256,47 @@ A partner or coordinator who leaves sends a `roster` message saying so, then del
 next partner's phone to sync removes them as above. A viewer can't send, so a viewer who leaves just deletes
 the keys, and a partner removes them from the Sharing screen. A vendor leaving deletes the wedding's keys from
 their phone (R11.3e). A vendor can't send, so partners see "Linked" until they unlink or remove the account.
+
+## Sync ends after the wedding
+
+Online sync is for planning and running the wedding, so it stops on its own afterwards. Every phone in the
+group, including viewers' and vendors', stops syncing at the end of the 14th day after the wedding date, in
+the phone's local time. For a wedding on Saturday 17 April 2027, the last day of syncing is Saturday 1 May.
+Every phone has the wedding date (it is synced, R11.4e; vendors get it in their view, R11.3b), so all of them
+work out the same end date without asking the server. The server never knows the wedding date.
+
+### Reminders
+
+Partners' and the coordinator's phones remind their users with a notification 14, 7, 3, 1 and 0 days before
+syncing stops: on the wedding day, then 7, 11, 13 and 14 days after it. The notifications are scheduled on the
+phone, like reminders (R9), not pushed by the server (R11.4c). A phone shows them only while online sync is
+on there. Viewers and vendors get no reminders; their phones simply stop syncing on the same day.
+
+The reminder says when syncing stops and, on partners' phones, offers **Keep syncing 30 more days**. The same
+choice is on the Sharing screen until syncing stops.
+
+### Keeping sync on for 30 more days
+
+Only a partner can extend sync. Their phone sends a signed `sync-extend` message on the group mailbox; every
+phone applies it only if a partner signed it (R11.6e). The end date moves 30 days later, to the end of the 44th
+day after the wedding, and the reminders start again for the new date: 14, 7, 3, 1 and 0 days before it. Sync
+can be extended once. If the wedding date changes, the end date moves with it, extended or not.
+
+### When syncing stops
+
+On the last day, each phone makes a final sync, then turns online sync off for this wedding. The plan stays on
+every phone, read-only for viewers and vendors as before; nothing is deleted from the phones. Changes made
+after that are not shared.
+
+The partners' phones then delete the group mailbox and the vendor mailboxes from the server, and every phone
+deletes its own inbox. Keys left with no mailbox are then forgotten by the server, so nothing about the group
+remains there. A phone that was offline and syncs later gets `401` or `404` and stops quietly. Anything a phone
+could not delete is removed by the server after 6 months without use (R11.9d).
+
+Cloud backup is separate and is not affected: backups continue as the user set them (R11.7).
+
+To share again after syncing has stopped, a partner turns sharing on again, which starts a new group; the
+others join it as before.
 
 ## Turning sync off
 

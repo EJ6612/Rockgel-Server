@@ -4,7 +4,8 @@ package server
 
 import "net/http"
 
-// apiError answers a request with a status and a short message that never repeats request data.
+// apiError answers a request with a status and a short message that never repeats request data. Handlers
+// return one; Server.wrap writes it as {"error": "..."} (docs/cloud-api.md).
 type apiError struct {
 	status int
 	msg    string

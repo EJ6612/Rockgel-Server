@@ -59,18 +59,19 @@ it.
 | Backup size | 32 MiB (33,554,432 bytes) | `413 Content Too Large` |
 | Sync message size | 4 MiB | `413 Content Too Large` |
 | Join request or approval size | 64 KiB | `413 Content Too Large` |
-| Backups kept per key | 5 newest | Older ones are deleted on upload |
-| Messages per fetch | 100 | `more: true` in the answer |
+| Backups kept per key | 3 newest | Older ones are deleted on upload |
+| Messages per fetch | 100, and about 1 MiB (always at least one message) | `more: true` in the answer |
+| Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a backup | The connection is closed |
 
 ## Data kept, and for how long (R11.9)
 
 | Data | Deleted |
 |---|---|
-| Backups | All but the 5 newest per key; all of them when the key is unused for 12 months |
-| Mailboxes, their grants and readers | When deleted by an owner, or unused for 12 months |
+| Backups | All but the 3 newest per key; all of them when the key is unused for 6 months |
+| Mailboxes, their grants and readers | When deleted by an owner, or unused for 6 months |
 | Messages | When every registered reader has acknowledged them, or after 30 days |
 | Invites | When used, declined or cancelled, or 72 hours after creation |
-| Access keys | When unused for 12 months; sync keys also when they open no mailbox |
+| Access keys | When unused for 6 months; sync keys also when they open no mailbox |
 
 "Used" means any request with that key or on that mailbox. The server records only the day of last use.
 A clean-up job runs every hour.
@@ -88,10 +89,10 @@ answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` 
 {
   "service": "rockgel-server",
   "apiVersion": 1,
-  "serverVersion": "0.2.9",
+  "serverVersion": "0.2.14",
   "maxBackupBytes": 33554432,
   "maxMessageBytes": 4194304,
-  "backupsKept": 5,
+  "backupsKept": 3,
   "requestsPerMinute": 60,
   "source": "https://github.com/ej6612/rockgel-server"
 }
@@ -194,7 +195,8 @@ Sequence numbers start at 1 and increase by one per message in each mailbox.
 ### `GET /v1/mailboxes/{mailbox}/messages?after=<seq>&limit=<n>`: fetch (owner, writer, reader)
 
 Messages with a sequence number above `after` (default 0), oldest first, at most `limit` (default and
-maximum 100):
+maximum 100) and about 1 MiB in all. A page always holds at least one message, however big. `more` is
+`true` when further messages are waiting; fetch again with `after` set to the last `seq` received:
 
 ```json
 { "messages": [ { "seq": 41, "body": "<base64url>" } ], "more": false }

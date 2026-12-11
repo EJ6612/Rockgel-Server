@@ -43,14 +43,14 @@ last="${codes% }"; last="${last##* }"
 check "61 requests within one minute with one key (61st)" 429 "$last"
 
 K="$(rand 32)"
-for i in 1 2 3 4 5 6; do upload "$K" "$TMP/small" > /dev/null; cp "$TMP/body" "$TMP/up$i"; done
+for i in 1 2 3 4; do upload "$K" "$TMP/small" > /dev/null; cp "$TMP/body" "$TMP/up$i"; done
 s="$(status GET /v1/backups "$K")"
 n="$(grep -o '"id"' "$TMP/body" | wc -l | tr -d ' ')"
 first_kept="$(grep -o '"id":"[^"]*"' "$TMP/up2" | cut -d'"' -f4)"
 grep -q "$first_kept" "$TMP/body" && ! grep -q "$(grep -o '"id":"[^"]*"' "$TMP/up1" | cut -d'"' -f4)" "$TMP/body" && ok=ok || ok="(wrong backups kept)"
-check "List backups with the right key after 6 uploads ($n listed)" 200 "$s" "$([[ $n == 5 ]] && echo "$ok" || echo "($n listed, expected 5)")"
+check "List backups with the right key after 4 uploads ($n listed)" 200 "$s" "$([[ $n == 3 ]] && echo "$ok" || echo "($n listed, expected 3)")"
 
-ID="$(grep -o '"id":"[^"]*"' "$TMP/up6" | cut -d'"' -f4)"
+ID="$(grep -o '"id":"[^"]*"' "$TMP/up4" | cut -d'"' -f4)"
 s="$(status GET "/v1/backups/$ID" "$K")"
 cmp -s "$TMP/body" "$TMP/small" && same=ok || same="(file differs)"
 check "Download a backup" 200 "$s" "$same"
