@@ -15,9 +15,10 @@
   var copy = document.getElementById("copy");
   if (navigator.clipboard) {
     copy.addEventListener("click", function () {
-      navigator.clipboard.writeText(location.href).then(function () {
-        copy.textContent = "Copied";
-      });
+      navigator.clipboard.writeText(location.href).then(
+        function () { copy.textContent = "Copied"; },
+        function () { copy.textContent = "Couldn't copy: copy the address bar instead"; }
+      );
     });
   } else {
     copy.hidden = true;

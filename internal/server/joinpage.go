@@ -56,7 +56,7 @@ func newJoinPage(sourceURL string) joinPage {
 		panic(err)
 	}
 	csp := "default-src 'none'; script-src '" + cspHash(script) + "'; style-src '" + cspHash(style) +
-		"'; connect-src 'none'; img-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+		"'; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
 	return joinPage{body: out.Bytes(), csp: csp}
 }
 

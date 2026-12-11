@@ -2,8 +2,8 @@
 # Rockgel sync protocol, version 1
 
 How Rockgel phones share a wedding plan, through the server or directly over Wi-Fi (SRS R11.1–R11.6, R11.12,
-R12). The server calls are in [cloud-api.md](cloud-api.md). Both apps must follow this document exactly; anything they disagree on breaks
-sync between Android and iPhone.
+R12). The server calls are in [cloud-api.md](cloud-api.md). Both apps must follow this document exactly;
+anything they disagree on breaks sync between Android and iPhone.
 
 **Design rules.** The server only stores and forwards opaque bytes (R11.8c). Everything is encrypted and
 signed on the phones (R11.6a, R11.6e). Only phones can add someone to a group (R11.6g). Only primitives that
@@ -465,7 +465,7 @@ The connection is encrypted with fresh keys every time (R12.6a). `k` is the key 
 3. Both compute:
 
    ```
-   transcript = SHA-256(k-tag || clientNonce || serverNonce || clientKey || serverKey)   // k-tag: the matched tag, ASCII
+   transcript = SHA-256(t || clientNonce || serverNonce || clientKey || serverKey)   // t: the server's announced tag, ASCII
    shared     = ECDH(own ephemeral private key, other ephemeral public key)
    c2s, s2c   = HKDF-SHA256(ikm = k || shared, salt = transcript,
                             info = "rockgel/wifi/c2s" | "rockgel/wifi/s2c", 32)
@@ -483,7 +483,8 @@ The connection is encrypted with fresh keys every time (R12.6a). `k` is the key 
 R12.6d):
 
 - A phone handles at most one incoming connection from each device (IP address) at once, and at most as many
-  in all as the group has other members; more are closed at once.
+  in all as there are phones it may sync with (a vendor's phone: the partners and the coordinator); more are
+  closed at once.
 - Each read waits at most 5 seconds (30 once the other phone is proven; 2 minutes while joining).
 - The first frame may be at most 4 KiB, checked before any memory is set aside.
 - A device that answers but fails a check is not tried again during that sync. A stranger's failed attempt
