@@ -5,8 +5,9 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -66,10 +67,27 @@ type testEnv struct {
 	pool  *pgxpool.Pool
 }
 
-// newEnv starts a server on a fresh database with a test clock and (by default) a generous rate limit.
+// testPowBits keeps the proof of work quick in tests.
+const testPowBits = 4
+
+// newEnv starts a server on a fresh database with a test clock and (by default) generous limits.
 func newEnv(t *testing.T, requestsPerMinute int) *testEnv {
 	t.Helper()
 	return newEnvWith(t, requestsPerMinute, Config{MaxBackupTransfers: 4})
+}
+
+// generous fills in limits high enough not to get in a test's way, where the test sets none.
+func generous(cfg Config) Config {
+	if cfg.PowBits == 0 {
+		cfg.PowBits = testPowBits
+	}
+	if cfg.AccountsPerIPHour == 0 {
+		cfg.AccountsPerIPHour = 10_000
+	}
+	if cfg.SignInsPerIPMinute == 0 {
+		cfg.SignInsPerIPMinute = 10_000
+	}
+	return cfg
 }
 
 // newEnvWith is newEnv with other settings.
@@ -77,7 +95,8 @@ func newEnvWith(t *testing.T, requestsPerMinute int, cfg Config) *testEnv {
 	t.Helper()
 	p := testPool(t)
 	if _, err := p.Exec(context.Background(),
-		"TRUNCATE invites, messages, mailbox_readers, mailbox_grants, mailboxes, backups, access_keys; "+
+		"TRUNCATE invites, messages, mailbox_readers, mailbox_grants, mailboxes, backups, access_keys, "+
+			"sign_ins, approvals, portal_sessions, accounts; "+
 			"SELECT lo_unlink(oid) FROM pg_largeobject_metadata"); err != nil {
 		t.Fatal(err)
 	}
@@ -86,13 +105,12 @@ func newEnvWith(t *testing.T, requestsPerMinute int, cfg Config) *testEnv {
 		requestsPerMinute = 100_000
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s := New(p, cfg, clock.Now, NewRateLimiter(requestsPerMinute, clock.Now), log)
+	s := New(p, generous(cfg), clock.Now, NewRateLimiter(requestsPerMinute, clock.Now), log)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 	return &testEnv{t: t, url: ts.URL, clock: clock, pool: p}
 }
 
-func randomBytes(n int) []byte { b := make([]byte, n); _, _ = rand.Read(b); return b }
 func newKey() string           { return encode(randomBytes(32)) }
 func newID() string            { return encode(randomBytes(32)) }
 func newReader() string        { return encode(randomBytes(16)) }
@@ -147,14 +165,80 @@ func (e *testEnv) do(method, path, key string, body any, headers ...string) resp
 }
 
 func (e *testEnv) upload(key string, data []byte) resp {
-	return e.do("POST", "/v1/backups", key, data, "Rockgel-Backup-Format", "1")
+	return e.do("POST", "/v2/backups", key, data, "Rockgel-Backup-Format", "1")
 }
 func (e *testEnv) send(key, mailbox string, data []byte) resp {
-	return e.do("POST", "/v1/mailboxes/"+mailbox+"/messages", key, data)
+	return e.do("POST", "/v2/mailboxes/"+mailbox+"/messages", key, data)
 }
-func (e *testEnv) grant(owner, mailbox, key, role string) resp {
-	return e.do("PUT", "/v1/mailboxes/"+mailbox+"/grants/"+hashOf(key), owner, `{"role":"`+role+`"}`)
+func (e *testEnv) mailbox(key, mailbox, kind string) resp {
+	return e.do("PUT", "/v2/mailboxes/"+mailbox, key, `{"kind":"`+kind+`"}`)
 }
+
+// grantKey grants a plain key (a viewer's device key or an inbox send key) a role.
+func (e *testEnv) grantKey(owner, mailbox, key, role string) resp {
+	return e.do("PUT", "/v2/mailboxes/"+mailbox+"/grants/keys/"+hashOf(key), owner, `{"role":"`+role+`"}`)
+}
+
+// grantAccount grants an account a role.
+func (e *testEnv) grantAccount(owner, mailbox string, a *testAccount, role string) resp {
+	return e.do("PUT", "/v2/mailboxes/"+mailbox+"/grants/accounts/"+a.id, owner, `{"role":"`+role+`"}`)
+}
+
+// testAccount is an account made in a test, with its first device.
+type testAccount struct {
+	id, username, loginKey, recoveryKey string
+	key, device                         string // the first device's key and id
+}
+
+// solvePow finds a counter meeting the challenge, as the app does.
+func solvePow(challenge string, bits int) string {
+	c, _ := decode(challenge, 16)
+	counter := make([]byte, 8)
+	for i := uint64(0); ; i++ {
+		binary.BigEndian.PutUint64(counter, i)
+		if powOK(c, counter, bits) {
+			return encode(counter)
+		}
+	}
+}
+
+func deviceJSON(id, key, name string) string {
+	return fmt.Sprintf(`{"id":%q,"keyHash":%q,"name":%q,"platform":"android"}`, id, hashOf(key), name)
+}
+
+// createAccountBody does the proof of work and returns the body for POST /v2/accounts.
+func (e *testEnv) createAccountBody(a *testAccount) string {
+	e.t.Helper()
+	ch := e.do("GET", "/v2/accounts/challenge", "", nil)
+	expect(e.t, 200, ch)
+	c := ch.json(e.t)
+	return fmt.Sprintf(`{"username":%q,"challenge":%q,"counter":%q,"loginKeyHash":%q,"recoveryKeyHash":%q,`+
+		`"wrappedByPassword":%q,"wrappedByRecovery":%q,"keyring":%q,"device":%s}`,
+		a.username, c["challenge"], solvePow(c["challenge"].(string), int(c["bits"].(float64))),
+		hashOf(a.loginKey), hashOf(a.recoveryKey), encode(randomBytes(60)), encode(randomBytes(60)),
+		encode(randomBytes(500)), deviceJSON(a.device, a.key, "Pixel 8"))
+}
+
+// newAccount creates an account with a random password and its first device.
+func (e *testEnv) newAccount(username string) *testAccount {
+	e.t.Helper()
+	a := &testAccount{username: username, loginKey: newKey(), recoveryKey: newKey(), key: newKey(), device: newReader()}
+	r := e.do("POST", "/v2/accounts", "", e.createAccountBody(a))
+	expect(e.t, 201, r)
+	a.id = r.json(e.t)["accountId"].(string)
+	return a
+}
+
+// signIn signs a new device into the account with the password and returns its key and id.
+func (e *testEnv) signIn(a *testAccount) (key, device string) {
+	e.t.Helper()
+	key, device = newKey(), newReader()
+	r := e.do("POST", "/v2/sessions", "", fmt.Sprintf(`{"username":%q,"loginKey":%q,"device":%s}`,
+		a.username, a.loginKey, deviceJSON(device, key, "Tablet")))
+	expect(e.t, 201, r)
+	return key, device
+}
+
 func (e *testEnv) count(table string) int {
 	var n int
 	if err := e.pool.QueryRow(context.Background(), "SELECT count(*) FROM "+table).Scan(&n); err != nil {

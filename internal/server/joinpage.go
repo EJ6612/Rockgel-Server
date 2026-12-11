@@ -11,18 +11,12 @@ import (
 	"net/http"
 )
 
-// The invite page (SRS R11.8f, R11.2c). An invite link is https://<server>/join#v1.<S>: a person without
+// The invite page (SRS R11.8f, R11.2c, R12.1a). An invite link is https://<server>/join#v2.<role>.<S>: a person without
 // the app who opens it in a browser gets this page, which hands the invite to Rockgel or says where to get
 // it. Browsers never send what follows the "#" to a server, so the invite's secret S stays on the phone
 // (R11.6d); the page's script reads it there. The page is the same for every invite, loads nothing from
 // any host, and its Content-Security-Policy forbids it to send anything (connect-src and form-action
 // 'none'). No universal links or App Links are used, so nothing here is checked by Apple or Google.
-
-// Where to get the apps (SRS R15.1, R15.2).
-const (
-	androidURL = "https://github.com/EJ6612/ProjectRockgel/releases/latest"
-	iosURL     = "https://github.com/EJ6612/Project-iRockgel"
-)
 
 //go:embed joinpage/join.html joinpage/join.css joinpage/join.js
 var joinFiles embed.FS
@@ -33,7 +27,7 @@ type joinPage struct {
 	csp  string
 }
 
-func newJoinPage(sourceURL string) joinPage {
+func newJoinPage(sourceURL string, appLinks []AppLink) joinPage {
 	read := func(name string) string {
 		b, err := joinFiles.ReadFile("joinpage/" + name)
 		if err != nil {
@@ -46,11 +40,10 @@ func newJoinPage(sourceURL string) joinPage {
 	var out bytes.Buffer
 	err := page.Execute(&out, map[string]any{
 		// Inserted exactly as they are, so the hashes below match what the browser sees.
-		"Style":      template.CSS(style),
-		"Script":     template.JS(script),
-		"AndroidURL": androidURL,
-		"IOSURL":     iosURL,
-		"SourceURL":  sourceURL,
+		"Style":     template.CSS(style),
+		"Script":    template.JS(script),
+		"AppLinks":  appLinks,
+		"SourceURL": sourceURL,
 	})
 	if err != nil {
 		panic(err)

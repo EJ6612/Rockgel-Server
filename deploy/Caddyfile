@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# HTTPS in front of the Rockgel API (R11.8d).
+# HTTPS in front of the Rockgel API and web portal (R11.8d, R12.8).
 # Caddy writes no access log unless a `log` directive is added, so client IP addresses are never
-# recorded (R11.9e). Do not add one.
+# recorded in a log (R11.9e). Do not add one.
 {
 	admin off
 	# Plain HTTP is not redirected: it is refused (see the http:// block below).
@@ -18,9 +18,11 @@
 	}
 
 	reverse_proxy {$ROCKGEL_UPSTREAM:server:8080} {
-		# The API never needs to know who is connecting.
+		# The server needs the connecting address only for an account's 30-day sign-in history and the
+		# limits by address on sign-ins and new accounts (R12.2c, R12.4d). It gets exactly that address,
+		# never one a client claims, and never logs it.
 		header_up -X-Forwarded-For
-		header_up -X-Real-IP
+		header_up X-Real-IP {remote_host}
 	}
 
 	header {

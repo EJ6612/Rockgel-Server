@@ -6,10 +6,10 @@ package server
 
 import "time"
 
-// The numbers the SRS fixes (R11.8d, R11.9), in one place.
+// The numbers the SRS fixes (R11.8d, R11.9, R12), in one place.
 const (
-	APIVersion = 1
-	Version    = "0.2.25"
+	APIVersion = 2
+	Version    = "0.2.31"
 
 	MaxBackupBytes      = 32 << 20 // R11.8d: refuse backups over 32 MiB
 	MaxMessageBytes     = 4 << 20  // R11.8d: one sync message
@@ -25,5 +25,21 @@ const (
 	// first sent. The joiner's phone confirms within seconds; this only covers a phone that never does.
 	ApprovalPickupTime = time.Hour
 	MessageTTL         = 30 * 24 * time.Hour // R11.9b
-	IdleMonths         = 6                   // R11.9d
+	IdleMonths         = 6                   // R11.9d: mailboxes, devices and viewer keys
+
+	// Accounts (R12).
+	MaxKeyringBytes      = 256 << 10           // the encrypted keyring
+	MaxDevices           = 20                  // R12.4a: devices signed into one account at once
+	MaxDeviceName        = 40                  // characters
+	AccountIdleMonths    = 12                  // an account unused this long is deleted
+	SignInHistory        = 30 * 24 * time.Hour // R12.4d
+	ApprovalTTL          = 10 * time.Minute    // R12.5b
+	ChallengeTTL         = 10 * time.Minute    // a proof-of-work challenge
+	DefaultPowBits       = 22                  // about 4 million hashes, a few seconds on a phone
+	AccountsPerIPHour    = 5                   // new accounts from one IP address
+	SignInsPerIPMinute   = 20                  // sign-in attempts from one IP address
+	FailedSignInsPerHour = 10                  // failed sign-ins for one username
+	PortalIdle           = 30 * time.Minute    // R12.8e
+	PortalMaxAge         = 12 * time.Hour      // R12.8e
+	maxOpenChallenges    = 100_000             // challenges held in memory at once
 )

@@ -1,12 +1,20 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
-# Rockgel server API, version 1
+# Rockgel server API, version 2
 
-This is the HTTPS API of the Rockgel server (SRS R11.8, R11.12). Both apps follow it, and any server that
-implements it can be chosen under "Use your own server" (R11.11). How the phones use these calls to sync is
+This is the HTTPS API of the Rockgel server (SRS R11.8, R11.12, R12). Both apps follow it, and any server that
+implements it can be chosen under "Use your own server" (R11.11). How the devices use these calls to sync is
 in [sync-protocol.md](sync-protocol.md).
 
-The server is zero-knowledge: everything it stores was encrypted on a phone with keys it never has. It has
-no accounts, and it never sees names, planning data, recovery codes, group secrets or invite secrets.
+The server can't read plans: everything it stores about a wedding was encrypted on a device with keys it
+never has. It never sees passwords, recovery codes, real names, planning data, group secrets or invite
+secrets.
+
+Partners, Day-of Coordinators and vendors who sync through a server sign in with an **account**: a username
+and a password (R12). For that, the server knows each account's username, its devices, which teams it is in
+and with what role, and, for 30 days, where it signed in from. Viewers join without an account, and a device
+used alone or only in a Wi-Fi-only team never contacts the server.
+
+Version 2 replaces version 1, which had no accounts. Version 1 was never released, so nothing moves across.
 
 ## Conventions
 
@@ -14,74 +22,139 @@ no accounts, and it never sees names, planning data, recovery codes, group secre
 - **Binary values** (keys, ids, tokens, message bodies inside JSON) are **base64url without padding**.
 - **Errors** have a JSON body `{"error": "<short message>"}`. The message never repeats request data.
 - **Times** are ISO 8601 in UTC, e.g. `2027-04-17T14:03:00Z`.
+- **Usernames** are 3 to 30 characters from `A–Z`, `a–z`, `0–9` and `_`. They are not case-sensitive:
+  `JaneDoe88` and `janedoe88` are one account. The server keeps the spelling given at sign-up for display,
+  and compares the lower-case form. A username can't be changed.
 
-## Access keys
+## Accounts
 
-Every request except `GET /v1/info`, the invite page `GET /join`, and the two calls of someone joining (see
-[Invites](#invites)) carries an access key:
+### Keys made from the password
+
+The password never leaves the device (R12.3a). The device turns it into two keys: a **login key**, which it
+sends, and an **unlock key**, which it keeps.
+
+```
+salt      = SHA-256("rockgel/account/v1/" || lower-case username, UTF-8)
+master    = PBKDF2-HMAC-SHA256(password = the password in Unicode NFC, UTF-8; salt; iterations = 600000; length = 32)
+loginKey  = HKDF(master, "rockgel/account/login")
+unlockKey = HKDF(master, "rockgel/account/unlock")
+```
+
+`HKDF(k, label)` is as in [sync-protocol.md](sync-protocol.md#cryptography). The salt comes from the
+username, so a device can derive both keys before it has talked to the server. PBKDF2 with SHA-256 is built
+into Android (javax.crypto), iOS (CommonCrypto) and every browser (Web Crypto), so the web portal can sign in
+without loading any code from elsewhere; 600,000 iterations follows OWASP's guidance for it.
+
+The server stores only `SHA-256(loginKey)`. Since a copy of the database still lets someone test password
+guesses at the cost of the PBKDF2 step, the apps require a password of at least 10 characters that isn't on
+their list of common passwords (R12.2a).
+
+The recovery code (R12.3c) works the same way: 24 characters in the form of the backup recovery code (R10.5),
+with spaces and dashes removed and in upper case, then:
+
+```
+rmaster          = PBKDF2-HMAC-SHA256(code; salt = SHA-256("rockgel/account/recovery/v1/" || lower-case username); 600000; 32)
+recoveryLoginKey = HKDF(rmaster, "rockgel/account/recovery-login")
+recoveryUnlock   = HKDF(rmaster, "rockgel/account/recovery-unlock")
+```
+
+### The keyring
+
+Each account has an **account key** `A`: 32 random bytes made by the device that created the account. `A`
+encrypts the account's **keyring**, which holds its team secrets, identity keys and backup key
+([sync-protocol.md](sync-protocol.md#the-keyring)). The server stores:
+
+- `keyring`: `0x01 || nonce || AES-GCM(A, nonce, keyring JSON, aad = "rockgel/keyring/v1")`;
+- `wrappedByPassword`: `0x01 || nonce || AES-GCM(unlockKey, nonce, A, aad = "rockgel/account-key/password")`;
+- `wrappedByRecovery`: the same with `recoveryUnlock` and `aad = "rockgel/account-key/recovery"`.
+
+The keyring has a **version**, a number the server raises by one on every change. A device sends the version
+it started from, so two devices can't overwrite each other's changes unseen (`409`, then it reads the
+keyring again, merges and retries).
+
+### Proof of work
+
+Accounts are created only in the app (R12.2c). Before creating one, the app does a few seconds of work, which
+costs a person nothing and makes creating many accounts slow:
+
+```
+find the smallest counter (8 bytes, big-endian) for which
+SHA-256("rockgel/account/pow" || challenge || counter) starts with `bits` zero bits
+```
+
+The server sets `bits` (22 by default, about 4 million hashes). A challenge can be used once, within 10 minutes.
+
+## Device keys
+
+Every request except those listed as "no key" carries a **device key**:
 
 ```
 Authorization: Bearer <32-byte key, base64url>
 ```
 
-The server stores only `SHA-256(key)`. There are two kinds of key, and a key keeps its kind for life:
+Each device makes its own device key from a secret that never leaves it
+([sync-protocol.md](sync-protocol.md#keys)), and the server stores only `SHA-256(key)`. There are two kinds:
 
-| Kind | Derived from | Used for |
-|---|---|---|
-| Backup key | The recovery code (below) | `/v1/backups` |
-| Sync key | A secret kept on one phone; each phone has its own ([sync-protocol.md](sync-protocol.md#keys)) | `/v1/mailboxes`, `/v1/invites` |
+| Kind | Belongs to | Made by | Can use |
+|---|---|---|---|
+| **Account device** | An account | Creating the account or signing in on a device (below) | Everything its account can use: the account's mailbox grants, inbox, backups, keyring, devices and approvals |
+| **Viewer device** | Nothing else | A viewer's device, when it creates its inbox or a partner grants it access | Only the mailboxes granted to that key |
 
-A key becomes known to the server the first time it is used to upload a backup, to create a mailbox, or when
-a mailbox owner grants it access. A **sync key is forgotten as soon as it has no access to any mailbox**, so
-a key whose mailbox was deleted gets `401`.
+A viewer device key is forgotten as soon as it has no access to any mailbox, so a removed viewer gets `401`.
+An account device key is forgotten when the device signs out, is signed out, or its account is deleted.
 
-### The backup key
-
-Both apps derive it the same way, so a backup made on either phone can be found and restored from the other
-(R11.7e). `code` is the 24-character recovery code (R10.5) with spaces and dashes removed, in upper case,
-encoded as UTF-8.
-
-```
-master    = PBKDF2-HMAC-SHA256(password = code, salt = "rockgel/cloud/v1", iterations = 600000, length = 32)
-backupKey = HKDF-SHA256(ikm = master, salt = empty, info = "rockgel/cloud/access-key", length = 32)
-```
-
-The salt is fixed because there is no account to store one in. The slow PBKDF2 step runs on the phone, so a
-copy of the server's database can't be used to guess recovery codes cheaply. The backup file itself is
-encrypted with the recovery code as R10.5 describes before it is uploaded (R11.7h); the server never decrypts
-it.
+Every device has its own key, so the limit of 60 requests a minute applies to each device, and one device can
+be signed out without touching the others (R12.4e).
 
 ## Limits
 
 | Limit | Value | Answer when exceeded |
 |---|---|---|
-| Requests per minute, per access key or invite token | 60 | `429 Too Many Requests` |
+| Requests per minute, per device key, invite token, approval token or web portal session | 60 | `429 Too Many Requests` |
+| New accounts per IP address | 5 an hour | `429` |
+| Sign-in attempts per IP address | 20 a minute | `429` |
+| Failed sign-ins per username | 10 an hour; then that username can't sign in until the hour is over | `429` |
 | Backup size | 32 MiB (33,554,432 bytes) | `413 Content Too Large` |
 | Sync message size | 4 MiB | `413 Content Too Large` |
+| Keyring size | 256 KiB | `413 Content Too Large` |
 | Join request or approval size | 64 KiB | `413 Content Too Large` |
-| Backups kept per key | 3 newest | Older ones are deleted on upload |
+| Backups kept per account | 3 newest | Older ones are deleted on upload |
+| Devices per account | 20 | `409` |
 | Messages per fetch | 100, and about 1 MiB (always at least one message) | `more: true` in the answer |
-| Data stored on the whole server | Set by whoever runs it (`ROCKGEL_MAX_STORAGE_MB`), so the disk never fills | `507 Insufficient Storage` on uploads, sends and invite requests or approvals; reading and deleting still work |
+| Data stored on the whole server | Set by whoever runs it (`ROCKGEL_MAX_STORAGE_MB`), so the disk never fills | `507 Insufficient Storage` on uploads, sends, new accounts and invite requests or approvals; reading and deleting still work |
 | Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a backup | The connection is closed |
 
-## Data kept, and for how long (R11.9)
+The limits by IP address and username can be changed by whoever runs the server, with
+`ROCKGEL_ACCOUNTS_PER_IP_HOUR`, `ROCKGEL_SIGN_INS_PER_IP_MINUTE` and `ROCKGEL_FAILED_SIGN_INS_PER_HOUR`. They
+are counted in memory only, for an hour at most. Behind an HTTPS proxy, the server
+takes the address from the header named by `ROCKGEL_CLIENT_IP_HEADER` (`X-Real-IP` with the Caddy set-up in
+this repository, which sets it to the connecting address and drops any the client sent).
+
+## Data kept, and for how long (R11.9, R12)
 
 | Data | Deleted |
 |---|---|
-| Backups | All but the 3 newest per key; all of them when the key is unused for 6 months |
-| Mailboxes, their grants and readers | When deleted by an owner, or unused for 6 months |
+| Accounts: username, hashes of the login and recovery keys, the encrypted keyring and account key, the approval setting, the day of sign-up and of last use | When the account is deleted (at once, R12.7), or unused for 12 months, with everything below that belongs to it |
+| Devices: id, name, platform, hash of the device key, the day it signed in and was last used | When it signs out or is signed out, when its account is deleted, or unused for 6 months |
+| Sign-in history: time, IP address, and the device or "web portal" | After 30 days |
+| Backups | All but the 3 newest per account; all of them when the account is deleted |
+| Mailboxes, their grants and readers | When deleted by an owner, when their last owner's account is deleted, or unused for 6 months |
 | Messages | When every registered reader has acknowledged them, or after 30 days |
 | Invites | When the joiner confirms the welcome, when declined or cancelled, an hour after the welcome was first collected, or 72 hours after creation |
-| Access keys | When unused for 6 months; sync keys also when they open no mailbox |
+| Sign-in approvals | When answered, or after 10 minutes |
+| Web portal sessions (a hash of the session token) | At sign-out, after 30 minutes without use, or 12 hours after sign-in |
+| Viewer device keys | When unused for 6 months, or when they open no mailbox |
+| Inbox send keys | With their inbox, or when their grant is removed. They are used only when a new group secret is sent, so they don't expire on their own while their inbox is in use |
 
-"Used" means any request with that key or on that mailbox. The server records only the day of last use.
-A clean-up job runs every hour.
+"Used" means any request with that key or on that mailbox, or a sign-in. The server records only the day of
+last use. A clean-up job runs every hour. The server's logs never record IP addresses or request contents
+(R11.9e); IP addresses are kept only in the sign-in history and the in-memory limits above.
 
 ---
 
 ## Server information
 
-### `GET /v1/info`
+### `GET /v2/info`
 
 No key. The apps call this before saving a server address (R11.11b): the address is accepted only if this
 answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` the app supports.
@@ -89,32 +162,38 @@ answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` 
 ```json
 {
   "service": "rockgel-server",
-  "apiVersion": 1,
-  "serverVersion": "0.2.25",
+  "apiVersion": 2,
+  "serverVersion": "0.2.31",
   "maxBackupBytes": 33554432,
   "maxMessageBytes": 4194304,
   "backupsKept": 3,
   "requestsPerMinute": 60,
-  "source": "https://github.com/ej6612/rockgel-server"
+  "source": "https://github.com/ej6612/rockgel-server",
+  "portal": "https://rockgel.ej6612.dev/account",
+  "privacyPolicy": "https://rockgel.ej6612.dev/privacy",
+  "termsOfUse": "https://rockgel.ej6612.dev/terms"
 }
 ```
+
+The app links to the privacy policy and terms of use from here on its consent screen (R14.5) and when
+creating an account (R12.2).
 
 ## Invite page
 
 ### `GET /join`
 
 No key. The page an invite link opens in a browser (R11.2c, R11.8f). An invite link is
-`https://<server>/join#v1.<S>` ([sync-protocol.md](sync-protocol.md#the-invite)); browsers never send the part
-after the `#` to a server, so the server never sees the invite's secret `S` (R11.6d). The server answers
-every request for `/join` with the same static HTML page, whose own script reads `S` in the browser and
-offers:
+`https://<server>/join#v2.<role>.<S>` ([sync-protocol.md](sync-protocol.md#the-invite)); browsers never send
+the part after the `#` to a server, so the server never sees the invite's secret `S` (R11.6d). The server
+answers every request for `/join` with the same static HTML page, whose own script reads the link in the
+browser, says which role the invite is for, and offers:
 
-- **Open in Rockgel**: a `rockgel://join/v1?server=<this server's address>&s=<S>` link, which opens the
-  invite in the app if it is installed;
-- **Copy invite link**, to paste into "Join a wedding" in the app;
-- where to get the Android and iPhone apps, for someone who doesn't have Rockgel yet.
+- **Open in Rockgel**: a `rockgel://join/v2?server=<this server's address>&r=<role>&s=<S>` link, which opens
+  the invite in the app if it is installed;
+- **Copy invite link**, to paste into "I have an invite" in the app;
+- where to get the app (App Store, Google Play and F-Droid), for someone who doesn't have Rockgel yet.
 
-A link with no `#v1.` part, or a malformed one, shows a message asking for the whole link again.
+A link with no `#v2.` part, or a malformed one, shows a message asking for the whole link again.
 
 The page loads nothing from any host and can't send anything: its `Content-Security-Policy` is
 `default-src 'none'`, with only its own inline script and style allowed by hash, and `connect-src`,
@@ -127,47 +206,191 @@ R11.10c).
 
 ---
 
-## Backups
+## Creating an account and signing in
 
-### `POST /v1/backups`: upload
+### `GET /v2/accounts/challenge`: get a proof-of-work challenge
 
-Body: the encrypted backup file, `Content-Type: application/octet-stream`. Header
-`Rockgel-Backup-Format: <integer>` gives the backup format version (R10.3). A new key is registered by its
-first upload.
+No key. `200 OK` with `{"challenge": "<16 bytes>", "bits": 22, "expiresAt"}`.
+
+### `POST /v2/accounts`: create an account (in the app only, R12.2)
+
+No key. Body:
+
+```json
+{
+  "username": "JaneDoe88",
+  "challenge": "<from the call above>",
+  "counter": "<8 bytes>",
+  "loginKeyHash": "<SHA-256(loginKey)>",
+  "recoveryKeyHash": "<SHA-256(recoveryLoginKey)>",
+  "wrappedByPassword": "<...>",
+  "wrappedByRecovery": "<...>",
+  "keyring": "<...>",
+  "device": { "id": "<16 random bytes>", "keyHash": "<SHA-256(device key)>", "name": "Pixel 8", "platform": "android" }
+}
+```
+
+`platform` is `android`, `ios` or `other`; `name` is up to 40 characters, chosen by the user (the app suggests
+the model). The device in the request is the account's first device, signed in at once.
 
 | Status | Meaning |
 |---|---|
-| `201 Created` | `{"id", "createdAt", "sizeBytes", "formatVersion"}` |
+| `201 Created` | `{"accountId": "<16 bytes>", "keyringVersion": 1}` |
+| `400` | A malformed field or username |
+| `403` | The challenge is unknown, expired or used, or the counter doesn't meet it |
+| `409` | That username is taken |
+| `429` | Too many new accounts from this IP address |
+| `507` | The server is full |
+
+### `POST /v2/sessions`: sign in on a device (R12.4)
+
+No key. Body: `{"username", "loginKey" or "recoveryLoginKey", "device": {"id", "keyHash", "name", "platform"}}`.
+The server hashes the key it receives and compares.
+
+- With the password, and the account's approval setting off: `201 Created` with
+  `{"accountId", "wrappedByPassword", "keyring", "keyringVersion"}`. The device is signed in and its key works
+  from now on.
+- With the password, and the setting on (R12.5): `202 Accepted` with
+  `{"approval": "<32-byte token>", "code": "123456", "expiresAt"}`. The device shows the code and waits; see
+  [Approvals](#approvals).
+- With the recovery code: `201 Created` with `{"accountId", "wrappedByRecovery", "keyring", "keyringVersion"}`,
+  without approval: the recovery code is the way back in when no device is left. The app then asks for a new
+  password ([Changing the password](#put-v2accountpassword-change-the-password)).
+
+`401` for an unknown username or a wrong password or code, the same in every case. `409` if the account
+already has 20 devices. Every successful sign-in is added to the sign-in history.
+
+### `GET /v2/sessions/{approval}`: wait for approval (no key)
+
+`202 Accepted` while waiting; `201 Created` with the same body as a sign-in once a signed-in device approves;
+`410 Gone` if it was declined or expired. The device asks every few seconds while its screen is open.
+
+### `DELETE /v2/sessions/self`: sign out this device
+
+The device's key is forgotten at once. `204 No Content`.
+
+## The account
+
+All of these need an account device key; a viewer device key gets `403`.
+
+### `GET /v2/account`
+
+```json
+{
+  "accountId": "...", "username": "JaneDoe88", "createdAt": "...", "requireApproval": false,
+  "devices": [ { "id": "...", "name": "Pixel 8", "platform": "android", "signedInAt": "...", "lastUsed": "2027-04-01", "current": true } ],
+  "signIns": [ { "at": "...", "ip": "203.0.113.7", "via": "Pixel 8" } ]
+}
+```
+
+`via` is a device's name or `web portal`. The sign-in history covers the last 30 days.
+
+### `GET /v2/account/keyring` and `PUT /v2/account/keyring`
+
+`GET` answers `{"keyring", "keyringVersion"}`. `PUT` takes `{"keyring", "baseVersion"}` and answers
+`{"keyringVersion"}`, or `409` with the current version if `baseVersion` isn't it.
+
+### `PUT /v2/account/password`: change the password
+
+Body: `{"currentLoginKey" or "recoveryLoginKey", "newLoginKeyHash", "wrappedByPassword"}`: changing the password
+needs the current password or the recovery code, even on a signed-in device (R12.6). `204 No Content`; `401` if
+the proof is wrong. Other devices stay signed in.
+
+### `PUT /v2/account/recovery`: replace the recovery code
+
+Body: `{"currentLoginKey", "recoveryKeyHash", "wrappedByRecovery"}`. `204`; `401` if the password is wrong.
+
+### `PUT /v2/account/settings`
+
+Body: `{"requireApproval": true | false}`. Turning approval **off** also needs `"currentLoginKey"`; turning it on
+doesn't. `204`; `401` if the password is wrong.
+
+### `PUT /v2/account/devices/self`
+
+Body: `{"name"}`. Renames this device. `204`.
+
+### `DELETE /v2/account/devices/{id}`: sign out another device (R12.4e)
+
+Body: `{"currentLoginKey"}`. That device's key and readers are deleted at once. `204`; `401` if the password is
+wrong; `404` for no such device. The account's teams then replace their secret
+([sync-protocol.md](sync-protocol.md#signing-out-a-device)).
+
+### `DELETE /v2/account`: delete the account (R12.7)
+
+Body: `{"currentLoginKey"}`. Deletes, at once and with no way back:
+
+- the account, its keyring, wrapped keys, settings and sign-in history;
+- every device of the account, its personal inbox and its pending approvals;
+- every backup of the account;
+- every mailbox grant of the account. A mailbox left with no owner is deleted with its messages.
+
+`204 No Content`; `401` if the password is wrong. The account's teams learn of it from the
+[member list](#get-v2mailboxesmailboxmembers-who-may-use-a-mailbox), and a remaining partner's device replaces
+the group's secret ([sync-protocol.md](sync-protocol.md#leaving)).
+
+## Approvals
+
+Only when the account's approval setting is on (R12.5): signing in on a new device, or to the web portal,
+also needs a yes from a signed-in device. There is no push service (R11.4c), so a signed-in device sees a
+request when its user opens the app or the account screen.
+
+### `GET /v2/account/approvals`
+
+`200 OK` with `{"approvals": [{"id", "kind": "device" | "portal", "name": "<device name, or web portal>", "ip", "code", "expiresAt"}]}`.
+
+### `POST /v2/account/approvals/{id}`
+
+Body: `{"approve": true | false}`. The user approves only once the code matches the one on the device or page
+asking to sign in. `204`; `410` if it already expired.
+
+---
+
+## Backups (R11.7)
+
+All need an account device key: backups belong to the account, so every device signed into it can list and
+restore them. A viewer device key gets `403`. The backup file is encrypted on the device with the account's
+backup key, from the keyring, before it is uploaded (R11.7h); the server never decrypts it.
+
+### `POST /v2/backups`: upload
+
+Body: the encrypted backup file, `Content-Type: application/octet-stream`. Header
+`Rockgel-Backup-Format: <integer>` gives the backup format version (R10.3).
+
+| Status | Meaning |
+|---|---|
+| `201 Created` | `{"id", "createdAt", "sizeBytes", "formatVersion", "device"}`, where `device` is the uploading device's name |
 | `400` | Missing format header, or empty body |
-| `401` | No key, or a malformed one |
-| `403` | The key is a sync key |
 | `413` | Over 32 MiB |
 | `507` | The server is full (see Limits); try again later |
 
-### `GET /v1/backups`: list
+### `GET /v2/backups`: list
 
-`200 OK` with `{"backups": [{"id", "createdAt", "sizeBytes", "formatVersion"}, ...]}`, newest first.
-`401` for a key the server doesn't know: with a wrong recovery code the app shows no backups (R11.7c).
+`200 OK` with `{"backups": [{"id", "createdAt", "sizeBytes", "formatVersion", "device"}, ...]}`, newest first.
 
-### `GET /v1/backups/{id}`: download
+### `GET /v2/backups/{id}`: download
 
-`200 OK` with the file as `application/octet-stream` and the `Rockgel-Backup-Format` header. `404` if this
-key has no such backup.
+`200 OK` with the file as `application/octet-stream` and the `Rockgel-Backup-Format` header. `404` if the
+account has no such backup.
 
-### `DELETE /v1/backups/{id}`: delete one
+### `DELETE /v2/backups/{id}` and `DELETE /v2/backups`: delete one, or all (R11.7d, R12.7e)
 
-`204 No Content`, or `404`.
-
-### `DELETE /v1/backups`: delete all (R11.7d)
-
-`204 No Content`. The key stays known, so a following list returns `{"backups": []}`.
+`204 No Content`, or `404` for an unknown id.
 
 ---
 
 ## Mailboxes
 
-A mailbox is a queue of encrypted, signed messages. Its 32-byte id is chosen by the phones, derived from a
-secret the server never has. Each key's access to a mailbox is a **grant** with one role:
+A mailbox is a queue of encrypted, signed messages. Its 32-byte id is chosen by the devices, derived from a
+secret the server never has. It has a **kind**, set when it is created and fixed:
+
+| Kind | What it is |
+|---|---|
+| `group` | A team's group mailbox (one per epoch) |
+| `vendor` | One vendor account's share of the plan |
+| `inbox` | A member's personal inbox |
+
+Access to a mailbox is a **grant** with one role, given either to an **account** (every device signed into it
+uses the grant) or to a **key** (a viewer's device key, or an inbox send key):
 
 | Role | Send | Fetch and acknowledge | Register readers | Manage grants, delete |
 |---|---|---|---|---|
@@ -176,51 +399,82 @@ secret the server never has. Each key's access to a mailbox is a **grant** with 
 | `reader` | | ✓ | ✓ | |
 | `sender` | ✓ | | | |
 
-A mailbox always keeps at least one owner. For every mailbox call:
+Which grants each kind allows, so that partners, coordinators and vendors always have accounts (R12.1a):
+
+| Kind | `owner` | `writer` | `reader` | `sender` |
+|---|---|---|---|---|
+| `group` | Accounts (partners) | Accounts (the coordinator) | Accounts or viewer device keys | — |
+| `vendor` | Accounts (partners, coordinator) | — | Accounts (the vendor) | — |
+| `inbox` | The account, or the viewer device key, that created it | — | — | Keys (the inbox send key) |
+
+A grant that breaks this table gets `409`. A mailbox always keeps at least one owner. For every mailbox call:
 
 | Status | Meaning |
 |---|---|
 | `401` | No key, a malformed key, or a key the server doesn't know (including a forgotten one) |
-| `403` | A backup key, or a sync key with no suitable grant on this mailbox |
+| `403` | A key with no suitable grant on this mailbox |
 | `404` | No such mailbox |
 
-### `PUT /v1/mailboxes/{mailbox}`: create
+### `PUT /v2/mailboxes/{mailbox}`: create
 
-The caller's key becomes the owner. `201 Created`, or `200 OK` if the caller already owns it. `409` if it
-exists with another owner.
+Body: `{"kind": "group" | "vendor" | "inbox"}`. For `group` and `vendor`, the caller's account becomes the
+owner (a viewer device key gets `403`). For `inbox`, the caller's account, or its viewer device key, becomes
+the owner; an account has one inbox. `201 Created`, or `200 OK` if the caller already owns it. `409` if it
+exists with another owner or kind.
 
-### `DELETE /v1/mailboxes/{mailbox}`: delete (owner)
+### `DELETE /v2/mailboxes/{mailbox}`: delete (owner)
 
-Deletes the mailbox with its messages, grants and readers. Keys left with no grant are forgotten.
+Deletes the mailbox with its messages, grants and readers. Viewer device keys left with no grant are forgotten.
 `204 No Content`.
 
-### `PUT /v1/mailboxes/{mailbox}/grants/{keyHash}`: grant access (owner)
+### `PUT /v2/mailboxes/{mailbox}/grants/accounts/{accountId}` and `.../grants/keys/{keyHash}`: grant access (owner)
 
-`keyHash` is `SHA-256(key)`: the owner never sends the other key itself. Body: `{"role": "owner" | "writer" |
-"reader" | "sender"}`. Replaces any earlier role for that key. `204 No Content`; `409` if the hash belongs to a backup
-key, or if the change would leave no owner.
+Body: `{"role": "owner" | "writer" | "reader" | "sender"}`. Replaces any earlier role. `keyHash` is
+`SHA-256(key)`: the owner never sends the other key itself. `204 No Content`; `404` for an unknown account;
+`409` if the grant breaks the table above or would leave no owner.
 
-### `DELETE /v1/mailboxes/{mailbox}/grants/{keyHash}`: remove access (owner)
+### `DELETE /v2/mailboxes/{mailbox}/grants/accounts/{accountId}` and `.../grants/keys/{keyHash}`: remove access (owner)
 
-`204 No Content`; `409` if it would leave no owner.
+The account's devices' readers here, or the key's, go too, and messages only they were waiting for are
+deleted. `204 No Content`; `409` if it would leave no owner.
 
-### `PUT /v1/mailboxes/{mailbox}/readers/{reader}`: register a receiving device (owner, writer, reader)
+### `GET /v2/mailboxes/{mailbox}/members`: who may use a mailbox
 
-`reader` is a random 16-byte id the device chooses for this mailbox, and means nothing elsewhere. The device
-receives messages sent from now on: `200 OK` with `{"ackedSeq": <n>}`, the last sequence number it is treated
-as having. Registering again changes nothing. Messages are kept until every registered reader acknowledges
-them, or for 30 days.
+Owner, writer or reader. Lists the grants, so devices can tell when an account was deleted or a device signed
+out, which only the server knows (R12.4e, R12.7c):
 
-### `DELETE /v1/mailboxes/{mailbox}/readers/{reader}` (owner, writer, reader)
+```json
+{
+  "accounts": [ { "accountId": "...", "username": "JaneDoe88", "role": "owner", "devices": ["<device id>", "..."] } ],
+  "keys": [ { "keyHash": "...", "role": "reader" } ]
+}
+```
 
-The device leaves. Messages only it was waiting for are deleted. `204 No Content`.
+### `PUT /v2/mailboxes/{mailbox}/readers/{reader}`: register a receiving device (owner, writer, reader)
 
-### `POST /v1/mailboxes/{mailbox}/messages`: send (owner, writer, sender)
+`reader` is a random 16-byte id chosen for this mailbox, meaning nothing elsewhere. Messages sent from now on
+are kept for it: `200 OK` with `{"ackedSeq": <n>}`, the last sequence number it is treated as having.
+Registering again changes nothing. Messages are kept until every registered reader acknowledges them, or for 30
+days.
+
+A reader belongs to a device: with no body, the device making the call. An owner may register a reader for
+another member's device, so messages are kept for it from that moment
+([sync-protocol.md](sync-protocol.md#removing-a-member-r116f)), with the body `{"accountId", "deviceId"}` (a
+device signed into an account with a grant here) or `{"keyHash"}` (a viewer's device key with a grant here).
+`403` for a non-owner registering for someone else; `409` if that device has no access to the mailbox. A
+device's readers are deleted when it signs out or is signed out, and its key's when the key is forgotten.
+
+### `DELETE /v2/mailboxes/{mailbox}/readers/{reader}` (owner, writer, reader)
+
+The reader leaves. Messages only it was waiting for are deleted. Only the reader's own device, or an owner, can
+remove it; from anyone else the call changes nothing. `204 No Content`.
+
+### `POST /v2/mailboxes/{mailbox}/messages`: send (owner, writer, sender)
 
 Body: one encrypted message, `application/octet-stream`, up to 4 MiB. `201 Created` with `{"seq": <n>}`.
 Sequence numbers start at 1 and increase by one per message in each mailbox.
 
-### `GET /v1/mailboxes/{mailbox}/messages?after=<seq>&limit=<n>`: fetch (owner, writer, reader)
+### `GET /v2/mailboxes/{mailbox}/messages?after=<seq>&limit=<n>`: fetch (owner, writer, reader)
 
 Messages with a sequence number above `after` (default 0), oldest first, at most `limit` (default and
 maximum 100) and about 1 MiB in all. A page always holds at least one message, however big. `more` is
@@ -232,21 +486,24 @@ maximum 100) and about 1 MiB in all. A page always holds at least one message, h
 
 Nothing else is returned: no sender and no time.
 
-### `POST /v1/mailboxes/{mailbox}/ack`: acknowledge (owner, writer, reader)
+### `POST /v2/mailboxes/{mailbox}/ack`: acknowledge (owner, writer, reader)
 
-Body: `{"reader": "<reader id>", "upTo": <seq>}`. Records that this device has every message up to `upTo`,
-then deletes messages every reader has. `204 No Content`; `404` if the reader isn't registered.
+Body: `{"reader": "<reader id>", "upTo": <seq>}`. Records that this reader has every message up to `upTo`,
+then deletes messages every reader has. Only the reader's own device can acknowledge for it. `204 No Content`;
+`404` if the reader isn't registered, or belongs to another device.
 
 ---
 
 ## Invites
 
-An invite link carries a one-time secret `S` that the server never sees (R11.6d). From it both phones derive
+An invite link carries a one-time secret `S` that the server never sees (R11.6d). From it both devices derive
 an invite token `T` ([sync-protocol.md](sync-protocol.md#joining)); the server stores only `SHA-256(T)`.
 
-The person joining has no access key yet, so **for the joiner's two calls the token is the credential**:
+The person joining has no access to the team yet, so **for the joiner's calls the token is the credential**:
 whoever has the link can send one join request, but nothing is shared until the inviter approves after
-comparing the 6-digit code (R11.2d).
+comparing the 6-digit code (R11.2d). Someone invited as a partner, coordinator or vendor signs in or creates an
+account first (R12.1a), so the inviter can grant their account; the server refuses to grant those roles to a
+viewer device key.
 
 An unknown, used, declined, cancelled or expired token gets **`410 Gone`** in every case, so the server
 reveals nothing about which invites exist.
@@ -255,46 +512,118 @@ reveals nothing about which invites exist.
 repeated join request, approval or collection gets the same answer as the first. A different join request
 or approval is refused, so an invite still works only once.
 
-### `POST /v1/invites`: create (inviter, sync key)
+### `POST /v2/invites`: create (inviter, account device key)
 
 Body: `{"token": "<T>"}`. The invite expires in 72 hours. `201 Created` with `{"expiresAt"}`; `409` if the
-token is already in use.
+token is already in use. Only the device that created it can see and answer it.
 
-### `POST /v1/invites/{token}/request`: ask to join (joiner, no key)
+### `POST /v2/invites/{token}/request`: ask to join (joiner, no key)
 
 Body: the encrypted join request, up to 64 KiB. Works once: `202 Accepted`, and `202` again for the same
 bytes; `410` for a different request, or once the inviter has answered.
 
-### `GET /v1/invites/{token}`: check for a request (inviter)
+### `GET /v2/invites/{token}`: check for a request (inviter)
 
-Only the key that created the invite, so only the inviting phone sees the request (R11.2d). `200 OK` with
-`{"state": "open" | "requested" | "approved", "expiresAt", "joinRequest": "<base64url>" | null}`. `403` for
-another key, `410` if gone.
+`200 OK` with `{"state": "open" | "requested" | "approved", "expiresAt", "joinRequest": "<base64url>" | null}`.
+`403` for another device, `410` if gone.
 
-### `POST /v1/invites/{token}/approve`: approve (inviter)
+### `POST /v2/invites/{token}/approve`: approve (inviter)
 
 Body: the encrypted welcome for the joiner, up to 64 KiB. `204 No Content`, and `204` again for the same
 bytes; `409` if nobody has asked to join yet, or if a different welcome was already sent.
 
-### `POST /v1/invites/{token}/decline` and `DELETE /v1/invites/{token}`: decline or cancel (inviter)
+### `POST /v2/invites/{token}/decline` and `DELETE /v2/invites/{token}`: decline or cancel (inviter)
 
 Both end the invite at once. `204 No Content`.
 
-### `GET /v1/invites/{token}/response`: wait for the answer (joiner, no key)
+### `GET /v2/invites/{token}/response`: wait for the answer (joiner, no key)
 
 `202 Accepted` with `{"state": "open" | "requested"}` while waiting; `200 OK` with the encrypted welcome as
 `application/octet-stream`; `410` if declined, cancelled, expired or already confirmed. The welcome can be
 collected again until the joiner confirms it, or for one hour after it was first collected.
 
-### `DELETE /v1/invites/{token}/response`: confirm the welcome arrived (joiner, no key)
+### `DELETE /v2/invites/{token}/response`: confirm the welcome arrived (joiner, no key)
 
-Send once the welcome is stored on the phone. The invite is used and is deleted at once (R11.9c).
+Send once the welcome is stored on the device. The invite is used and is deleted at once (R11.9c).
 `204 No Content`; `409` if the invite hasn't been approved; `410` if it is already gone, which a repeated
 confirmation can take as done.
 
 ---
 
+## Web portal (R12.8)
+
+Every server serves a small website for its accounts at `/account`, built into the server, so a server run
+from this repository has one too. It is for looking things up and deleting data; it can't create accounts
+(R12.2c) and can't read plans.
+
+### Pages
+
+| Address | Shows |
+|---|---|
+| `/account` | Signing in; once signed in, the account: username, sign-up date, the approval setting, devices, and the sign-in history of the last 30 days |
+| `/account/teams` | Each team the account is in, from the server's own records only: members by username and role, how many viewers, the vendor accounts the team shares with, when the team's mailbox was last used, and the space it takes. Couples' names, the wedding date and the plan are encrypted, so they never appear (R12.8b) |
+| `/account/delete` | Deleting the account's backups; for a partner, deleting the team's data on the server; deleting the account ([Deleting](#deleting)) |
+| `/privacy`, `/terms` | The server's privacy policy and terms of use |
+| Every page | Links to the privacy policy, the terms of use, and the app on the App Store, Google Play and F-Droid |
+
+Whoever runs a server sets the policy, terms and store links (`ROCKGEL_PRIVACY_FILE`, `ROCKGEL_TERMS_FILE`,
+`ROCKGEL_APP_LINKS`); the repository has templates.
+
+### Signing in
+
+The sign-in page runs the password through the [same steps as the app](#keys-made-from-the-password) in the
+browser, with the browser's own Web Crypto, and sends only the login key to `POST /account/session`. The
+password never reaches the server. With the approval setting on, the page then shows a 6-digit code and waits
+for a signed-in device to approve ([Approvals](#approvals)); **Use recovery code instead** signs in with the
+recovery code, for someone with no signed-in device left (R12.5). Sign-ins count toward the same limits as
+the app's and appear in the sign-in history as "web portal".
+
+A signed-in browser holds a session cookie, `__Host-rockgel_session`: `Secure`, `HttpOnly`,
+`SameSite=Strict`, ending after 30 minutes without use or 12 hours after sign-in. The server keeps only its
+hash. It is the only cookie, and it isn't used for anything else.
+
+### The portal's own calls
+
+The pages call these with the session cookie. They are part of the portal, not of the API the apps use.
+
+| Call | Does |
+|---|---|
+| `POST /account/session` | Body `{"username", "loginKey" or "recoveryLoginKey"}`. `201` with the cookie; `202` with `{"approval", "code", "expiresAt"}` when approval is on; `401` as for a device |
+| `GET /account/session/{approval}` | `202` while waiting; `201` with the cookie once approved; `410` if declined or expired |
+| `DELETE /account/session` | Signs the browser out |
+| `GET /account/api/account` | As `GET /v2/account`, with no device marked current |
+| `GET /account/api/teams` | `{"teams": [{"yourRole", "members": [{"username", "role"}], "viewers", "vendors", "lastUsed", "bytes"}], "vendorShares": [{"sharedBy", "lastUsed", "bytes"}]}` |
+| `DELETE /account/api/devices/{id}` | Signs out a device |
+| `DELETE /account/api/backups` | Deletes the account's backups |
+| `DELETE /account/api/teams` | Deletes the team's data (partners only, else `403`) |
+| `DELETE /account/api/account` | Deletes the account |
+
+Each `DELETE` under `/account/api` takes `{"currentLoginKey"}` and answers `204`, `401` for a wrong password or
+an ended session, or `403` without the `Rockgel-Portal: 1` header.
+
+### Deleting
+
+Each choice asks for the password again in the page, which sends the login key:
+
+| Choice | Who | What happens |
+|---|---|---|
+| Delete my backups | Anyone | `DELETE /v2/backups` |
+| Delete the team's data | A partner | Deletes every `group` and `vendor` mailbox the account owns, with their messages. Online sync stops for the whole team; every device keeps its plan ([sync-protocol.md](sync-protocol.md#when-a-teams-server-data-is-deleted)) |
+| Delete my account | Anyone | `DELETE /v2/account`, at once |
+
+### Security
+
+The pages load nothing from any other host. Their `Content-Security-Policy` is `default-src 'none'`, with
+`script-src`, `style-src`, `connect-src` and `form-action` set to `'self'`, and `base-uri` and
+`frame-ancestors` set to `'none'`. They also send `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex`.
+Every request that changes something needs the session cookie and a `Rockgel-Portal: 1` header, which a form
+on another site can't add.
+
+---
+
 ## Checks against SRS Table 4.7
 
-`scripts/api-check.sh` sends each request in Table 4.7 with curl to a running server and prints the answers.
-The same cases run as automated tests in `internal/server/api_test.go`.
+`scripts/api-check.sh` (which runs the Go program `cmd/api-check`) sends each request in Table 4.7 to a running
+server and checks the answers. It makes a few throwaway accounts and deletes them at the end; run it at most
+once an hour from one address, since one row checks the limit of 5 new accounts an hour. The same cases run as
+automated tests in `internal/server/api_test.go` and `internal/server/portal_test.go`.

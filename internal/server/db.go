@@ -23,6 +23,7 @@ var migrations = []struct {
 	{2, "V2__writer_role.sql"},
 	{3, "V3__backups_as_large_objects.sql"},
 	{4, "V4__invite_delivery.sql"},
+	{5, "V5__accounts.sql"},
 }
 
 // Connect opens a connection pool to PostgreSQL.
@@ -43,8 +44,9 @@ func Connect(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	return pgxpool.NewWithConfig(ctx, pc)
 }
 
-// Migrate applies the migrations that have not run yet, at start-up. The schema holds only what R11.8c
-// allows: hashed keys and encrypted data, no names, email addresses, IP addresses or planning data.
+// Migrate applies the migrations that have not run yet, at start-up. The schema holds only what R11.8c and
+// R12 allow: hashed keys, encrypted data, usernames, devices and a 30-day sign-in history; no real names,
+// email addresses, passwords or planning data.
 // Migrations already released are never edited; a change is always a new numbered script.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{.Title}} · Rockgel</title>
+<link rel="stylesheet" href="/account/assets/portal.css">
+{{if .App}}<script src="/account/assets/portal.js" defer></script>{{end}}
+</head>
+<body>
+<header>
+<a class="brand" href="/account">Rockgel</a>
+<nav id="nav" hidden>
+<a href="/account">Account</a>
+<a href="/account/teams">Teams</a>
+<a href="/account/delete">Delete</a>
+<button id="signout" type="button" class="link">Sign out</button>
+</nav>
+</header>
+<main id="main">
+{{if .App}}<noscript><p>Your account's pages need JavaScript: it turns your password into a key in this browser,
+so the password itself never reaches the server.</p></noscript>
+<p id="loading">Loading…</p>
+{{else}}{{.Body}}{{end}}
+</main>
+<footer>
+<p><a href="/privacy">Privacy policy</a> · <a href="/terms">Terms of use</a> · <a href="{{.SourceURL}}">Source code</a></p>
+<p>Get Rockgel: {{range $i, $l := .AppLinks}}{{if $i}} · {{end}}<a href="{{$l.URL}}">{{$l.Name}}</a>{{end}}</p>
+<p>New to Rockgel? Accounts are created in the app.</p>
+</footer>
+</body>
+</html>
