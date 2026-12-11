@@ -40,6 +40,95 @@ Sharing or Backup & restore screen and enter `https://<your domain>`.
 
 Updating: `git pull && docker compose up -d --build`. The database is migrated on start.
 
+### Setting up on Linode, step by step
+
+These steps were used for the first public Rockgel server. Other hosts work the same way: the parts that
+differ are the firewall and DNS screens.
+
+1. **Create the Linode.** In Cloud Manager, choose **Create** > **Linode**: an Ubuntu LTS image, the region
+   nearest your users, and a plan (**Nanode 1 GB** is enough for thousands of weddings; see
+   [Server size](#server-size)). Set a root password, and add your computer's SSH key
+   (`cat ~/.ssh/id_ed25519.pub`; make one with `ssh-keygen -t ed25519` if you have none). Note the
+   Linode's IPv4 and IPv6 addresses once it is running.
+
+2. **Point a name at it.** At your domain's DNS provider, add an `A` record for a subdomain, such as
+   `rockgel`, with the IPv4 address, and an `AAAA` record with the IPv6 address. A subdomain doesn't
+   affect anything else on the domain, such as a GitHub Pages site. Check it from your computer;
+   both should print the Linode's addresses:
+
+   ```bash
+   dig +short rockgel.example.org A
+   ```
+
+   ```bash
+   dig +short rockgel.example.org AAAA
+   ```
+
+3. **Add a firewall.** Under **Firewalls**, create one with the inbound policy **Drop** and the outbound
+   policy **Accept**, and add inbound rules that **Accept** TCP ports **22** (SSH), **80** and **443**
+   from all IPv4 and IPv6 addresses. Then, on the firewall's **Linodes** tab, assign it to your Linode: a
+   firewall does nothing until it is assigned. If you turn on `ufw` on the server as well, open the same
+   ports there.
+
+4. **Log in and update.** From your computer:
+
+   ```bash
+   ssh root@<the Linode's IPv4 address>
+   ```
+
+   ```bash
+   apt update && apt upgrade -y
+   ```
+
+   If `ssh` hangs without asking anything, the firewall is blocking port 22 (step 3).
+
+5. **Install Docker**, with Docker's install script, which also installs Docker Compose:
+
+   ```bash
+   curl -fsSL https://get.docker.com | sh
+   ```
+
+6. **On a 1 GB plan, add swap.** Run the two swap commands under [Server size](#server-size).
+
+7. **Start the server.** Follow the start of this section: clone the repository, copy `.env.example` to
+   `.env`, and set `ROCKGEL_DOMAIN` and `ROCKGEL_DB_PASSWORD` (`nano .env`). On a 1 GB plan, also
+   uncomment the `COMPOSE_FILE` line. Then run `docker compose up -d`.
+
+8. **Check it.** `docker compose ps` should show `db` healthy and `server` and `caddy` up. Caddy gets the
+   HTTPS certificate in the first minute; follow it with `docker compose logs -f caddy` (Ctrl-C to stop
+   watching). Then, on your computer, open `https://<your domain>/v1/info`, and run the full check from a
+   copy of this repository:
+
+   ```bash
+   scripts/api-check.sh https://<your domain>
+   ```
+
+**If the certificate fails.** A Caddy log line with `Timeout during connect (likely firewall problem)`
+means Let's Encrypt couldn't reach port 80: check that the firewall allows 80 and 443 and is assigned to
+the Linode (step 3), and that the DNS records point at the Linode (step 2). Caddy waits longer after each
+failed try, so once it's fixed, restart it to try again at once:
+
+```bash
+docker compose restart caddy
+```
+
+To check the server itself while the certificate is missing, ask it from the Linode, bypassing DNS and
+the firewall:
+
+```bash
+curl -sk --resolve <your domain>:443:127.0.0.1 https://<your domain>/v1/info
+```
+
+**Afterwards.** Once logging in with your SSH key works, turn off password logins, so the server can't be
+logged into by guessing the root password. Run this on the server, then check that `ssh` still logs you
+in from a new terminal before closing the old one:
+
+```bash
+echo 'PasswordAuthentication no' > /etc/ssh/sshd_config.d/00-no-passwords.conf && systemctl restart ssh
+```
+
+Ubuntu installs security updates by itself. For Rockgel updates, see "Updating" above.
+
 ### Testing on a local network
 
 For a demo without a domain name, set `ROCKGEL_DOMAIN` to the machine's local IP address and
