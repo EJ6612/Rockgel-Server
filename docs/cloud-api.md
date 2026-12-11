@@ -124,7 +124,9 @@ be signed out without touching the others (R12.4e).
 | Data stored on the whole server | Set by whoever runs it (`ROCKGEL_MAX_STORAGE_MB`), so the disk never fills | `507 Insufficient Storage` on uploads, sends, new accounts and invite requests or approvals; reading and deleting still work |
 | Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a backup | The connection is closed |
 
-The limits by IP address are counted in memory only, for an hour at most. Behind an HTTPS proxy, the server
+The limits by IP address and username can be changed by whoever runs the server, with
+`ROCKGEL_ACCOUNTS_PER_IP_HOUR`, `ROCKGEL_SIGN_INS_PER_IP_MINUTE` and `ROCKGEL_FAILED_SIGN_INS_PER_HOUR`. They
+are counted in memory only, for an hour at most. Behind an HTTPS proxy, the server
 takes the address from the header named by `ROCKGEL_CLIENT_IP_HEADER` (`X-Real-IP` with the Caddy set-up in
 this repository, which sets it to the connecting address and drops any the client sent).
 
@@ -142,6 +144,7 @@ this repository, which sets it to the connecting address and drops any the clien
 | Sign-in approvals | When answered, or after 10 minutes |
 | Web portal sessions (a hash of the session token) | At sign-out, after 30 minutes without use, or 12 hours after sign-in |
 | Viewer device keys | When unused for 6 months, or when they open no mailbox |
+| Inbox send keys | With their inbox, or when their grant is removed. They are used only when a new group secret is sent, so they don't expire on their own while their inbox is in use |
 
 "Used" means any request with that key or on that mailbox, or a sign-in. The server records only the day of
 last use. A clean-up job runs every hour. The server's logs never record IP addresses or request contents
@@ -432,7 +435,8 @@ Body: `{"role": "owner" | "writer" | "reader" | "sender"}`. Replaces any earlier
 
 ### `DELETE /v2/mailboxes/{mailbox}/grants/accounts/{accountId}` and `.../grants/keys/{keyHash}`: remove access (owner)
 
-`204 No Content`; `409` if it would leave no owner.
+The account's devices' readers here, or the key's, go too, and messages only they were waiting for are
+deleted. `204 No Content`; `409` if it would leave no owner.
 
 ### `GET /v2/mailboxes/{mailbox}/members`: who may use a mailbox
 
@@ -462,7 +466,8 @@ device's readers are deleted when it signs out or is signed out, and its key's w
 
 ### `DELETE /v2/mailboxes/{mailbox}/readers/{reader}` (owner, writer, reader)
 
-The reader leaves. Messages only it was waiting for are deleted. `204 No Content`.
+The reader leaves. Messages only it was waiting for are deleted. Only the reader's own device, or an owner, can
+remove it; from anyone else the call changes nothing. `204 No Content`.
 
 ### `POST /v2/mailboxes/{mailbox}/messages`: send (owner, writer, sender)
 
@@ -484,7 +489,8 @@ Nothing else is returned: no sender and no time.
 ### `POST /v2/mailboxes/{mailbox}/ack`: acknowledge (owner, writer, reader)
 
 Body: `{"reader": "<reader id>", "upTo": <seq>}`. Records that this reader has every message up to `upTo`,
-then deletes messages every reader has. `204 No Content`; `404` if the reader isn't registered.
+then deletes messages every reader has. Only the reader's own device can acknowledge for it. `204 No Content`;
+`404` if the reader isn't registered, or belongs to another device.
 
 ---
 

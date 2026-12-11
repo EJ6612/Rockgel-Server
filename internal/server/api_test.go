@@ -639,8 +639,12 @@ func TestMessagesDeletedOnceEveryReaderAcks(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		e.send(partner.key, box, []byte{byte(i)})
 	}
-	ack := func(rd string, upTo int) resp {
-		return e.do("POST", "/v2/mailboxes/"+box+"/ack", partner.key, fmt.Sprintf(`{"reader":"%s","upTo":%d}`, rd, upTo))
+	ack := func(rd string, upTo int) resp { // each reader is acknowledged by its own device
+		key := partner.key
+		if rd == phoneB {
+			key = tablet
+		}
+		return e.do("POST", "/v2/mailboxes/"+box+"/ack", key, fmt.Sprintf(`{"reader":"%s","upTo":%d}`, rd, upTo))
 	}
 	count := func() int {
 		return len(e.do("GET", "/v2/mailboxes/"+box+"/messages", partner.key, nil).json(t)["messages"].([]any))

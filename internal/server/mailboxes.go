@@ -399,7 +399,8 @@ func (s *Server) grant(w http.ResponseWriter, r *http.Request) error {
 	}))
 }
 
-// revoke takes an account's or a key's access away, e.g. when a vendor is removed (R11.6f). Owners only.
+// revoke takes an account's or a key's access away, with its readers, e.g. when a vendor is removed
+// (R11.6f). Owners only.
 func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 	return noContent(w, s.mailboxCall(r, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
 		to, err := parseGrantee(r)
@@ -409,10 +410,20 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 		if _, err := s.authorize(ctx, tx, mailbox, key, ownerOnly); err != nil {
 			return err
 		}
+		// The member's readers go with the grant: its devices can no longer fetch, so nothing should wait
+		// for them.
 		if to.account != nil {
 			_, err = exec(ctx, tx, "DELETE FROM mailbox_grants WHERE mailbox_id = $1 AND account_id = $2", mailbox, to.account)
+			if err == nil {
+				_, err = exec(ctx, tx, `
+					DELETE FROM mailbox_readers r USING access_keys k
+					WHERE r.mailbox_id = $1 AND k.key_hash = r.device_key_hash AND k.account_id = $2`, mailbox, to.account)
+			}
 		} else {
 			_, err = exec(ctx, tx, "DELETE FROM mailbox_grants WHERE mailbox_id = $1 AND key_hash = $2", mailbox, to.key)
+			if err == nil {
+				_, err = exec(ctx, tx, "DELETE FROM mailbox_readers WHERE mailbox_id = $1 AND device_key_hash = $2", mailbox, to.key)
+			}
 		}
 		if err != nil {
 			return err
@@ -420,8 +431,10 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 		if err := requireAnOwner(ctx, tx, mailbox); err != nil {
 			return err
 		}
-		_, err = forgetOrphanKeys(ctx, tx)
-		return err
+		if _, err = forgetOrphanKeys(ctx, tx); err != nil {
+			return err
+		}
+		return pruneMailboxes(ctx, tx, [][]byte{mailbox})
 	}))
 }
 
@@ -572,17 +585,21 @@ func readerDevice(ctx context.Context, tx pgx.Tx, mailbox []byte, t readerFor) (
 	return device, err
 }
 
-// removeReader drops a reader id, e.g. when a device leaves, so messages no longer wait for it.
+// removeReader drops a reader id, e.g. when a device leaves, so messages no longer wait for it. Only the
+// reader's own device or an owner can drop it; anyone else's request changes nothing.
 func (s *Server) removeReader(w http.ResponseWriter, r *http.Request) error {
 	return noContent(w, s.mailboxCall(r, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
 		reader, err := readerID(r.PathValue("reader"))
 		if err != nil {
 			return err
 		}
-		if _, err := s.authorize(ctx, tx, mailbox, key, canRead); err != nil {
+		acc, err := s.authorize(ctx, tx, mailbox, key, canRead)
+		if err != nil {
 			return err
 		}
-		if _, err := exec(ctx, tx, "DELETE FROM mailbox_readers WHERE mailbox_id = $1 AND reader_id = $2", mailbox, reader); err != nil {
+		if _, err := exec(ctx, tx, `
+			DELETE FROM mailbox_readers WHERE mailbox_id = $1 AND reader_id = $2 AND (device_key_hash = $3 OR $4)`,
+			mailbox, reader, acc.keyHash, acc.role == roleOwner); err != nil {
 			return err
 		}
 		return pruneMailboxes(ctx, tx, [][]byte{mailbox})
@@ -697,7 +714,8 @@ func (s *Server) fetchMessages(w http.ResponseWriter, r *http.Request) error {
 }
 
 // ack records that a reader has everything up to upTo, then deletes messages every reader of the mailbox
-// has (R11.9b). An ack past the newest message counts as the newest.
+// has (R11.9b). An ack past the newest message counts as the newest. Only the reader's own device can
+// acknowledge for it; another device's reader answers 404, as if it weren't registered.
 func (s *Server) ack(w http.ResponseWriter, r *http.Request) error {
 	key, mailbox, err := s.mailboxKey(r)
 	if err != nil {
@@ -712,14 +730,16 @@ func (s *Server) ack(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	err = s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		if _, err := s.authorize(ctx, tx, mailbox, key, canRead); err != nil {
+		acc, err := s.authorize(ctx, tx, mailbox, key, canRead)
+		if err != nil {
 			return err
 		}
 		n, err := exec(ctx, tx, `
 			UPDATE mailbox_readers r
 			SET acked_seq = GREATEST(r.acked_seq, LEAST($1, m.next_seq - 1))
 			FROM mailboxes m
-			WHERE m.id = r.mailbox_id AND r.mailbox_id = $2 AND r.reader_id = $3`, req.UpTo, mailbox, reader)
+			WHERE m.id = r.mailbox_id AND r.mailbox_id = $2 AND r.reader_id = $3 AND r.device_key_hash = $4`,
+			req.UpTo, mailbox, reader, acc.keyHash)
 		if err != nil {
 			return err
 		}
