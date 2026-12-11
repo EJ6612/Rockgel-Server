@@ -32,6 +32,7 @@ upload() { status POST /v1/backups "$1" -H 'Rockgel-Backup-Format: 1' -H 'Conten
 
 echo "Rockgel API check against $BASE"
 head -c 1000 /dev/urandom > "$TMP/small"
+head -c 1000 /dev/urandom > "$TMP/other"
 
 check "List backups with no access key" 401 "$(status GET /v1/backups "")"
 check "List backups with a wrong access key" 401 "$(status GET /v1/backups "$(rand 32)")"
@@ -86,7 +87,8 @@ check "Fetch a mailbox with the old key after a member is removed" 401 "$(status
 T1="$(rand 32)"; T2="$(rand 32)"
 status POST /v1/invites "$PARTNER" "${J[@]}" -d "{\"token\":\"$T1\"}" > /dev/null
 status POST "/v1/invites/$T1/request" "" --data-binary "@$TMP/small" > /dev/null
-check "Request an invite that was already used" 410 "$(status POST "/v1/invites/$T1/request" "" --data-binary "@$TMP/small")"
+# Someone else using the link afterwards (repeating the same request is a safe retry, and gets 202).
+check "Request an invite that was already used" 410 "$(status POST "/v1/invites/$T1/request" "" --data-binary "@$TMP/other")"
 check "Request an invite that doesn't exist or has expired" 410 "$(status POST "/v1/invites/$T2/request" "" --data-binary "@$TMP/small")"
 
 # Plain HTTP: the connection must be closed with nothing returned.

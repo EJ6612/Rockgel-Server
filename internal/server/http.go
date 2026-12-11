@@ -81,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	route("POST /v1/invites", s.createInvite)
 	route("POST /v1/invites/{token}/request", s.requestInvite)
 	route("GET /v1/invites/{token}/response", s.inviteResponse)
+	route("DELETE /v1/invites/{token}/response", s.confirmResponse)
 	route("GET /v1/invites/{token}", s.inviteStatus)
 	route("POST /v1/invites/{token}/approve", s.approveInvite)
 	route("POST /v1/invites/{token}/decline", s.endInvite)

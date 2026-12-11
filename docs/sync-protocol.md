@@ -218,8 +218,13 @@ keeps the view with the largest stamp.
    or the new `V` with the couple's names and wedding date (vendor).
 10. The inviter sends a `roster` message adding the member. For a vendor, it sends a first `vendor-view`. For
     anyone else, it sends a `snapshot` to the joiner's inbox so they don't have to wait for history.
-11. The joiner collects the welcome with `GET /v1/invites/{T}/response`, registers a reader id on its
-    mailbox, and syncs.
+11. The joiner collects the welcome with `GET /v1/invites/{T}/response` and stores it, then confirms with
+    `DELETE /v1/invites/{T}/response`, which deletes the invite. It registers a reader id on its mailbox
+    and syncs.
+
+If a call in steps 6–11 gets no answer, the phone repeats it with exactly the same bytes, which is safe
+([cloud-api.md](cloud-api.md#invites), "Retrying"): it keeps the request and the sealed welcome until the invite is done. A
+`410` on a repeated confirmation means the first one arrived.
 
 ## Removing a member (R11.6f)
 

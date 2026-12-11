@@ -71,7 +71,7 @@ it.
 | Backups | All but the 3 newest per key; all of them when the key is unused for 6 months |
 | Mailboxes, their grants and readers | When deleted by an owner, or unused for 6 months |
 | Messages | When every registered reader has acknowledged them, or after 30 days |
-| Invites | When used, declined or cancelled, or 72 hours after creation |
+| Invites | When the joiner confirms the welcome, when declined or cancelled, an hour after the welcome was first collected, or 72 hours after creation |
 | Access keys | When unused for 6 months; sync keys also when they open no mailbox |
 
 "Used" means any request with that key or on that mailbox. The server records only the day of last use.
@@ -225,6 +225,10 @@ comparing the 6-digit code (R11.2d).
 An unknown, used, declined, cancelled or expired token gets **`410 Gone`** in every case, so the server
 reveals nothing about which invites exist.
 
+**Retrying.** If no answer arrives (the connection dropped), repeat the call with exactly the same body: a
+repeated join request, approval or collection gets the same answer as the first. A different join request
+or approval is refused, so an invite still works only once.
+
 ### `POST /v1/invites`: create (inviter, sync key)
 
 Body: `{"token": "<T>"}`. The invite expires in 72 hours. `201 Created` with `{"expiresAt"}`; `409` if the
@@ -232,7 +236,8 @@ token is already in use.
 
 ### `POST /v1/invites/{token}/request`: ask to join (joiner, no key)
 
-Body: the encrypted join request, up to 64 KiB. Works once. `202 Accepted`, or `410`.
+Body: the encrypted join request, up to 64 KiB. Works once: `202 Accepted`, and `202` again for the same
+bytes; `410` for a different request, or once the inviter has answered.
 
 ### `GET /v1/invites/{token}`: check for a request (inviter)
 
@@ -242,8 +247,8 @@ another key, `410` if gone.
 
 ### `POST /v1/invites/{token}/approve`: approve (inviter)
 
-Body: the encrypted welcome for the joiner, up to 64 KiB. `204 No Content`; `409` if nobody has asked to join
-yet.
+Body: the encrypted welcome for the joiner, up to 64 KiB. `204 No Content`, and `204` again for the same
+bytes; `409` if nobody has asked to join yet, or if a different welcome was already sent.
 
 ### `POST /v1/invites/{token}/decline` and `DELETE /v1/invites/{token}`: decline or cancel (inviter)
 
@@ -252,8 +257,14 @@ Both end the invite at once. `204 No Content`.
 ### `GET /v1/invites/{token}/response`: wait for the answer (joiner, no key)
 
 `202 Accepted` with `{"state": "open" | "requested"}` while waiting; `200 OK` with the encrypted welcome as
-`application/octet-stream`, after which the invite is deleted; `410` if declined, cancelled, expired or
-already collected.
+`application/octet-stream`; `410` if declined, cancelled, expired or already confirmed. The welcome can be
+collected again until the joiner confirms it, or for one hour after it was first collected.
+
+### `DELETE /v1/invites/{token}/response`: confirm the welcome arrived (joiner, no key)
+
+Send once the welcome is stored on the phone. The invite is used and is deleted at once (R11.9c).
+`204 No Content`; `409` if the invite hasn't been approved; `410` if it is already gone, which a repeated
+confirmation can take as done.
 
 ---
 
