@@ -209,7 +209,7 @@ scripts/api-check.sh https://<your domain>
 
 ## Development
 
-Requires [Go](https://go.dev/dl/) 1.25 or later. The server uses Go's standard library for HTTP and
+Requires [Go](https://go.dev/dl/) 1.26 or later. The server uses Go's standard library for HTTP and
 [pgx](https://github.com/jackc/pgx) for PostgreSQL; that is its only outside dependency, with no analytics,
 error tracking, CDN or push service (T-R11b step 18). List the full set with `go list -m all`.
 
