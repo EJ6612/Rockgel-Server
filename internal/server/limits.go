@@ -9,7 +9,7 @@ import "time"
 // The numbers the SRS fixes (R11.8d, R11.9), in one place.
 const (
 	APIVersion = 1
-	Version    = "0.2.20"
+	Version    = "0.2.21"
 
 	MaxBackupBytes      = 32 << 20 // R11.8d: refuse backups over 32 MiB
 	MaxMessageBytes     = 4 << 20  // R11.8d: one sync message
