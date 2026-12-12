@@ -164,6 +164,20 @@ the identity signing key, with no certificate.
 A `device-add` is accepted only from the group mailbox, never over Wi-Fi: only there has the server checked
 that the device is signed into the account ([Signing out a device](#signing-out-a-device)).
 
+### Starting again
+
+The plan lives only on the team's phones. If no phone that has it is left (the account's only phone was
+reinstalled, and nobody else is in the team), a new device waits for a snapshot that never comes. Its user can
+start again instead:
+
+1. The device asks the server for the group mailbox's member list and shows the other accounts' usernames:
+   if one of their phones has the plan, opening Rockgel there sends it.
+2. If the user still starts again: with no other account on the list, the device deletes the group mailbox
+   (when its account owns it). Otherwise it only removes its own readers, and the team carries on without
+   it; the account stays on the member list, where a partner can remove it.
+3. The team leaves the keyring. A partner's device then creates a new team, with itself as its first
+   partner, and invites the others again. A coordinator asks the couple for a new invite.
+
 ### Signing out a device
 
 A device is signed out (R12.4e) by itself, from another device of the account, or from the web portal. The
