@@ -153,10 +153,10 @@ the identity signing key, with no certificate.
    group mailbox. Its account's grants already let it use the group mailbox, the vendor mailboxes and the
    member's inbox.
 3. It registers a reader id on each, and syncs.
-4. The plan comes in a `snapshot` sent to the member's inbox by one device, chosen the same way on every
-   phone: the member's own other device with the lowest device id; if it has none, the lowest-id device of
-   the partner with the lowest member id who isn't this member; otherwise the coordinator's lowest-id device.
-   Only that device sends it, when it applies the `device-add`. Until then, if the account has a cloud backup
+4. The plan comes in a `snapshot` sent to the member's inbox by every other device that can edit: the
+   member's own other devices, the partners' and the coordinator's, each when it applies the `device-add`.
+   Leaving it to one chosen device could leave the new one waiting forever, because a reinstalled app's old
+   install stays in the roster but never syncs again. Until then, if the account has a cloud backup
    (R11.7), the device can restore the newest one and sync from there. A new device that has only the keyring
    (no roster yet) accepts the first `snapshot` in its inbox that is signed by a device the snapshot's own
    roster certifies, and checks everything after it against that roster.
