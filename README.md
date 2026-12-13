@@ -271,6 +271,7 @@ error tracking, CDN or push service (T-R11b step 18). List the full set with `go
 | `internal/server/api_test.go`, `portal_test.go` | Tests, including each row of SRS Table 4.7 |
 | `docs/` | The API and protocol, and the privacy policy and terms of use the server serves |
 | `deploy/Caddyfile` | HTTPS, refusing plain HTTP, no access logs |
+| `e2e/` | Browser checks of the web portal (below) |
 | `scripts/` | Test database, API check |
 
 ### Running the tests
@@ -284,6 +285,34 @@ eval "$(scripts/test-db.sh)"
 ```bash
 go test ./...
 ```
+
+### Browser checks of the web portal
+
+`e2e/` drives the portal in Chromium, Firefox and WebKit with [Playwright](https://playwright.dev): signing
+in with the password, the recovery code and approval, every page, signing a device out, deleting, and the
+security headers at work (Trusted Types, Cross-Origin-Opener-Policy, no console errors), and the invite page.
+Each test makes its own account. GitHub
+Actions runs them (`.github/workflows/portal-browsers.yml`) whenever the server code, the served policies or
+the checks change.
+
+To run them yourself you need [Node.js](https://nodejs.org) 22, Go, `openssl`, and a throwaway database
+named `rockgel_e2e`. `e2e/server.js` starts the server with HTTPS in front of it, since the portal's cookie is
+`Secure`. With the test database container from `scripts/test-db.sh` running:
+
+```bash
+docker exec rockgel-test-db createdb -U rockgel rockgel_e2e
+```
+
+```bash
+cd e2e && npm ci && npx playwright install --with-deps
+```
+
+```bash
+ROCKGEL_E2E_DATABASE_URL='postgres://rockgel:rockgel@127.0.0.1:55432/rockgel_e2e?sslmode=disable' npx playwright test
+```
+
+Add `--project=chromium` for one browser. A failure leaves a trace in `e2e/test-results/` (open it with
+`npx playwright show-trace`), and the server's log is in `e2e/server.log`.
 
 ### Running locally without Docker
 
