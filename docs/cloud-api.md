@@ -613,9 +613,23 @@ Each choice asks for the password again in the page, which sends the login key:
 
 ### Security
 
-The pages load nothing from any other host. Their `Content-Security-Policy` is `default-src 'none'`, with
-`script-src`, `style-src`, `connect-src` and `form-action` set to `'self'`, and `base-uri` and
-`frame-ancestors` set to `'none'`. They also send `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex`.
+The pages load nothing from any other host. Every portal answer (pages, assets and calls, errors included)
+has these headers:
+
+| Header | Value | Why |
+|---|---|---|
+| `Content-Security-Policy` | `default-src 'none'`; `script-src`, `style-src`, `connect-src` and `form-action` `'self'`; `base-uri` and `frame-ancestors` `'none'`; `require-trusted-types-for 'script'`; `trusted-types 'none'` | Nothing from other hosts, no framing, and no script injected through `innerHTML`, `eval` and the like. `portal.js` builds pages with `createElement` and `textContent` only, so it needs no Trusted Types policy, and none may be made. Browsers without Trusted Types ignore the last two directives |
+| `Cross-Origin-Opener-Policy` | `same-origin` | A page on another site that opens the portal gets no handle on its window |
+| `Cross-Origin-Resource-Policy` | `same-origin` | Other sites can't load the portal's pages, script or answers |
+| `Permissions-Policy` | `accelerometer`, `camera`, `geolocation`, `gyroscope`, `magnetometer`, `microphone`, `payment` and `usb` all `()` | Features the portal never uses are off |
+| `Referrer-Policy` | `no-referrer` | Links never pass on the portal's address |
+| `X-Content-Type-Options` | `nosniff` | Files are used only as the type they're sent as |
+| `X-Robots-Tag` | `noindex` | Search engines don't list the pages |
+
+Signing out and deleting the account also send `Clear-Site-Data: "cache", "storage"`, so the browser forgets
+what it kept from the portal; the session cookie is removed by `Set-Cookie` as well, which works where that
+header isn't known.
+
 Every request that changes something needs the session cookie and a `Rockgel-Portal: 1` header, which a form
 on another site can't add.
 

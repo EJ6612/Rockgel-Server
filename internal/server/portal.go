@@ -77,7 +77,15 @@ func newPortal(cfg Config, log *slog.Logger) *portal {
 	}
 }
 
-func (s *Server) portalRoutes(route func(string, handler)) {
+func (s *Server) portalRoutes(serverRoute func(string, handler)) {
+	// Every portal answer gets the portal's headers, errors included; handlers that answer with something
+	// other than JSON set them again with their own type.
+	route := func(pattern string, h handler) {
+		serverRoute(pattern, func(w http.ResponseWriter, r *http.Request) error {
+			portalHeaders(w, "application/json")
+			return h(w, r)
+		})
+	}
 	page := func(body func() []byte) handler {
 		return func(w http.ResponseWriter, r *http.Request) error {
 			portalHeaders(w, "text/html; charset=utf-8")
@@ -113,16 +121,40 @@ func (s *Server) portalRoutes(route func(string, handler)) {
 	route("DELETE /account/api/account", s.portalDeleteAccount)
 }
 
-// portalHeaders: the pages load nothing from any other host and can't be framed (R12.8e).
+// portalCSP: the pages load nothing from any other host and can't be framed (R12.8e). Trusted Types are
+// required and no policy may be made, so a script can't be injected through innerHTML, eval and the like:
+// portal.js builds pages with createElement and textContent only, and never needs one. Browsers without
+// Trusted Types ignore the last two directives.
+const portalCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; " +
+	"form-action 'self'; base-uri 'none'; frame-ancestors 'none'; " +
+	"require-trusted-types-for 'script'; trusted-types 'none'"
+
+// portalPermissions turns off the browser features the portal never uses, for it and anything it could
+// load. Only features every browser that reads the header knows, so none logs a warning.
+const portalPermissions = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), " +
+	"microphone=(), payment=(), usb=()"
+
+// portalHeaders go on every portal page, asset and call.
+//   - Cross-Origin-Opener-Policy: a page on another site that opens the portal, or that the portal links
+//     to, gets no handle on its window.
+//   - Cross-Origin-Resource-Policy: other sites can't load the portal's pages, script or answers.
 func portalHeaders(w http.ResponseWriter, ctype string) {
 	h := w.Header()
 	h.Set("Content-Type", ctype)
-	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "+
-		"form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	h.Set("Content-Security-Policy", portalCSP)
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("Permissions-Policy", portalPermissions)
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Robots-Tag", "noindex")
 	h.Set("Cache-Control", "no-store")
+}
+
+// clearSiteData asks the browser to forget what it kept from the portal: its cache and any storage. The
+// session cookie is removed separately (setSessionCookie), so this also works where the header isn't known.
+func clearSiteData(w http.ResponseWriter) {
+	w.Header().Set("Clear-Site-Data", `"cache", "storage"`)
 }
 
 // portalJSON answers a portal API call.
@@ -308,6 +340,7 @@ func (s *Server) portalSignOut(w http.ResponseWriter, r *http.Request) error {
 	}
 	setSessionCookie(w, "", -1)
 	portalHeaders(w, "application/json")
+	clearSiteData(w)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -513,6 +546,8 @@ func (s *Server) portalDeleteAccount(w http.ResponseWriter, r *http.Request) err
 		return err
 	}
 	setSessionCookie(w, "", -1)
+	portalHeaders(w, "application/json")
+	clearSiteData(w)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

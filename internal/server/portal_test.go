@@ -38,16 +38,45 @@ func cookieValue(t *testing.T, r resp) string {
 	return strings.TrimPrefix(strings.SplitN(sc, ";", 2)[0], sessionCookie+"=")
 }
 
+// wantPortalHeaders checks the security headers every portal answer has (docs/cloud-api.md, Web portal,
+// Security), exactly, so none can be weakened or dropped unnoticed.
+func wantPortalHeaders(t *testing.T, what string, r resp) {
+	t.Helper()
+	want := map[string]string{
+		"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; " +
+			"form-action 'self'; base-uri 'none'; frame-ancestors 'none'; " +
+			"require-trusted-types-for 'script'; trusted-types 'none'",
+		"Cross-Origin-Opener-Policy":   "same-origin",
+		"Cross-Origin-Resource-Policy": "same-origin",
+		"Permissions-Policy": "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), " +
+			"microphone=(), payment=(), usb=()",
+		"Referrer-Policy":        "no-referrer",
+		"X-Content-Type-Options": "nosniff",
+		"X-Robots-Tag":           "noindex",
+	}
+	for name, value := range want {
+		if got := r.header.Values(name); len(got) != 1 || got[0] != value {
+			t.Errorf("%s: %s is %q, want %q", what, name, got, value)
+		}
+	}
+}
+
+// wantClearSiteData checks that an answer asks the browser to forget the portal's cache and storage, or not.
+func wantClearSiteData(t *testing.T, what string, r resp, want bool) {
+	t.Helper()
+	if got := r.header.Get("Clear-Site-Data"); (got == `"cache", "storage"`) != want || (!want && got != "") {
+		t.Errorf("%s: Clear-Site-Data %q", what, got)
+	}
+}
+
 func TestPortalPages(t *testing.T) {
 	e := newEnv(t, 0)
 	for _, path := range []string{"/account", "/account/teams", "/account/delete", "/privacy", "/terms"} {
 		r := e.do("GET", path, "", nil)
 		expect(t, 200, r)
-		csp := r.header.Get("Content-Security-Policy")
-		for _, want := range []string{"default-src 'none'", "script-src 'self'", "connect-src 'self'", "frame-ancestors 'none'"} {
-			if !strings.Contains(csp, want) {
-				t.Errorf("%s: CSP %q lacks %q", path, csp, want)
-			}
+		wantPortalHeaders(t, path, r)
+		if r.header.Get("Cache-Control") != "no-store" {
+			t.Errorf("%s: Cache-Control %q", path, r.header.Get("Cache-Control"))
 		}
 		body := string(r.body)
 		for _, want := range []string{`href="/privacy"`, `href="/terms"`, DefaultAppLinks[0].URL} {
@@ -65,8 +94,42 @@ func TestPortalPages(t *testing.T) {
 		!strings.Contains(p, "<table>") || !strings.Contains(p, "<strong>Your password never reaches the server.</strong>") {
 		t.Fatal("the privacy policy isn't rendered")
 	}
-	expect(t, 200, e.do("GET", "/account/assets/portal.js", "", nil))
-	expect(t, 200, e.do("GET", "/account/assets/portal.css", "", nil))
+	for path, ctype := range map[string]string{
+		"/account/assets/portal.js":  "text/javascript; charset=utf-8",
+		"/account/assets/portal.css": "text/css; charset=utf-8",
+	} {
+		r := e.do("GET", path, "", nil)
+		expect(t, 200, r)
+		wantPortalHeaders(t, path, r)
+		if r.header.Get("Content-Type") != ctype {
+			t.Errorf("%s: Content-Type %q", path, r.header.Get("Content-Type"))
+		}
+	}
+	// Answers to the portal's calls have them too, errors included.
+	wantPortalHeaders(t, "a refused call", e.portalDo("GET", "/account/api/account", "", nil))
+	wantPortalHeaders(t, "a call without the portal header", e.do("DELETE", "/account/session", "", nil))
+}
+
+// portal.js must never need a Trusted Types policy: the CSP allows none, so a browser that enforces them
+// would stop the portal at the first use of one of these.
+func TestPortalScriptUsesNoTrustedTypesSinks(t *testing.T) {
+	js := string(newPortal(Config{}, nil).js)
+	for _, sink := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
+		"Function(", "srcdoc", "createPolicy", "DOMParser", "setHTML", "parseHTML", "createContextualFragment"} {
+		if strings.Contains(js, sink) {
+			t.Errorf("portal.js uses %s", sink)
+		}
+	}
+	// Timers with a function, never a string of code.
+	for _, timer := range []string{"setTimeout(\"", "setInterval(\"", "setTimeout('", "setInterval('"} {
+		if strings.Contains(js, timer) {
+			t.Errorf("portal.js passes code as a string to a timer")
+		}
+	}
+	// el() sets attributes by name: never an event handler (on...) or a script's src.
+	if strings.Contains(js, `"on`) || strings.Contains(js, `el("script"`) {
+		t.Error("portal.js sets an event handler attribute or makes a script element")
+	}
 }
 
 func TestPortalSignInAndAccount(t *testing.T) {
@@ -77,7 +140,10 @@ func TestPortalSignInAndAccount(t *testing.T) {
 	expect(t, 401, e.portalDo("POST", "/account/session", "", fmt.Sprintf(`{"username":%q,"loginKey":%q}`, a.username, newKey())))
 	expect(t, 401, e.portalDo("GET", "/account/api/account", "", nil))
 	e.clock.Advance(time.Second)
-	cookie := e.portalSignIn(a)
+	signIn := e.portalDo("POST", "/account/session", "", fmt.Sprintf(`{"username":%q,"loginKey":%q}`, a.username, a.loginKey))
+	expect(t, 201, signIn)
+	wantClearSiteData(t, "signing in", signIn, false)
+	cookie := cookieValue(t, signIn)
 	acct := e.portalDo("GET", "/account/api/account", cookie, nil).json(t)
 	if acct["username"] != "JaneDoe88" || len(acct["devices"].([]any)) != 1 {
 		t.Fatalf("account %v", acct)
@@ -94,7 +160,10 @@ func TestPortalSignInAndAccount(t *testing.T) {
 	e.clock.Advance(PortalIdle)
 	expect(t, 401, e.portalDo("GET", "/account/api/account", cookie, nil))
 	cookie = e.portalSignIn(a)
-	expect(t, 204, e.portalDo("DELETE", "/account/session", cookie, nil))
+	out := e.portalDo("DELETE", "/account/session", cookie, nil)
+	expect(t, 204, out)
+	wantPortalHeaders(t, "signing out", out)
+	wantClearSiteData(t, "signing out", out, true)
 	expect(t, 401, e.portalDo("GET", "/account/api/account", cookie, nil))
 	// 12 hours after sign-in, even in use.
 	cookie = e.portalSignIn(a)
@@ -158,7 +227,9 @@ func TestPortalTeamsAndDeleting(t *testing.T) {
 	// Every change needs the header and the password again.
 	expect(t, 403, e.do("DELETE", "/account/api/backups", "", proof, "Cookie", sessionCookie+"="+cookie))
 	expect(t, 401, e.portalDo("DELETE", "/account/api/backups", cookie, `{"currentLoginKey":"`+newKey()+`"}`))
-	expect(t, 204, e.portalDo("DELETE", "/account/api/backups", cookie, proof))
+	deleted := e.portalDo("DELETE", "/account/api/backups", cookie, proof)
+	expect(t, 204, deleted)
+	wantClearSiteData(t, "deleting backups", deleted, false) // still signed in
 	if e.count("backups") != 0 {
 		t.Fatal("backups remain")
 	}
@@ -175,7 +246,10 @@ func TestPortalTeamsAndDeleting(t *testing.T) {
 	expect(t, 404, e.portalDo("DELETE", "/account/api/devices/"+newReader(), cookie, proof))
 	expect(t, 204, e.portalDo("DELETE", "/account/api/devices/"+tabletID, cookie, proof))
 	expect(t, 401, e.do("GET", "/v2/account", tablet, nil))
-	expect(t, 204, e.portalDo("DELETE", "/account/api/account", cookie, proof))
+	gone := e.portalDo("DELETE", "/account/api/account", cookie, proof)
+	expect(t, 204, gone)
+	wantPortalHeaders(t, "deleting the account", gone)
+	wantClearSiteData(t, "deleting the account", gone, true)
 	expect(t, 401, e.portalDo("GET", "/account/api/account", cookie, nil))
 	expect(t, 401, e.do("GET", "/v2/account", jane.key, nil))
 	if e.count("accounts WHERE username = 'JaneDoe88'") != 0 || e.count("portal_sessions") != 2 {
