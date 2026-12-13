@@ -17,8 +17,8 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U rockgel" --health-interval 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
       - name: Check formatting
