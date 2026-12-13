@@ -76,6 +76,15 @@ func run(log *slog.Logger, args []string) error {
 	if err := server.Migrate(ctx, pool); err != nil {
 		return fmt.Errorf("migrating the database: %w", err)
 	}
+	if cfg.LoginPepper, err = server.LoadLoginPepper(cfg.LoginPepperFile); err != nil {
+		return err
+	}
+	if err := server.PrepareLoginPepper(ctx, pool, cfg.LoginPepper); err != nil {
+		return err
+	}
+	if cfg.LoginPepper == nil {
+		log.Warn("no login pepper: set ROCKGEL_LOGIN_PEPPER_FILE so a copy of the database can't be used to test passwords")
+	}
 
 	switch cmd {
 	case "migrate":

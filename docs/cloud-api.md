@@ -45,9 +45,16 @@ username, so a device can derive both keys before it has talked to the server. P
 into Android (javax.crypto), iOS (CommonCrypto) and every browser (Web Crypto), so the web portal can sign in
 without loading any code from elsewhere; 600,000 iterations follows OWASP's guidance for it.
 
-The server stores only `SHA-256(loginKey)`. Since a copy of the database still lets someone test password
-guesses at the cost of the PBKDF2 step, the apps require a password of at least 10 characters that isn't on
-their list of common passwords (R12.2a).
+The server never stores the login key, or even `SHA-256(loginKey)` as sent when the account is made. It
+stores `HMAC-SHA256(pepper, "rockgel/login-hash" || SHA-256(loginKey))`, where the **pepper** is a secret of
+at least 32 random bytes kept in a file outside the database (`ROCKGEL_LOGIN_PEPPER_FILE`). A copy of the
+database alone then can't be used to test password guesses; someone with the pepper file as well could test
+them at the cost of the PBKDF2 step, so the apps also require a password of at least 10 characters that isn't
+on their list of common passwords (R12.2a). The pepper changes nothing for devices: they send the same values.
+
+A server run without a pepper stores `SHA-256(loginKey)`. The first time it is given one, it keys every
+stored hash at start-up, and from then on it refuses to start without the same pepper; the database holds an
+HMAC of a fixed label under the pepper (`server_settings.login_pepper_check`) to tell.
 
 The recovery code (R12.3c) works the same way: 24 characters in the form of the backup recovery code (R10.5),
 with spaces and dashes removed and in upper case, then:

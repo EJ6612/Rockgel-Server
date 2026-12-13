@@ -47,7 +47,8 @@ docker compose up -d
 Check it with `curl https://<your domain>/v2/info`, and open `https://<your domain>/account` for the web portal. In the app, choose **Use your own server** on the
 Sharing or Backup & restore screen and enter `https://<your domain>`.
 
-Updating: `git pull && docker compose up -d --build`. The database is migrated on start.
+Updating: `git pull && docker compose up -d --build`. The database is migrated on start. The server also
+makes a login pepper the first time; back it up (see [The login pepper](#the-login-pepper)).
 
 ### Setting up on Linode, step by step
 
@@ -227,6 +228,22 @@ links to them when someone creates an account. They describe the Rockgel server,
 If you run a server for other people, write your own (Markdown, the same simple form), put them in a folder
 mounted into the `server` container, and set `ROCKGEL_PRIVACY_FILE` and `ROCKGEL_TERMS_FILE` in `.env`.
 `ROCKGEL_APP_LINKS` sets where the invite page and the portal send people to get the app; see `.env.example`.
+
+### The login pepper
+
+The server keys the stored hashes of every login and recovery key with a secret **pepper**
+(docs/cloud-api.md, "Keys made from the password"), so a stolen copy of the database can't be used to test
+password guesses. It makes the pepper the first time it starts, in the `server-secrets` volume
+(`/secrets/login-pepper` in the container), away from the database.
+
+- **Back it up**, but not next to database dumps: someone with both is back to testing guesses. To copy it out:
+  `docker compose cp server:/secrets/login-pepper ./login-pepper` (then keep it somewhere safe and delete the copy).
+- **Don't lose it.** Without the pepper nobody can sign in, and the server refuses to start rather than turn
+  every sign-in away. Restoring a database also needs the pepper file from the same server.
+- A server that ran without a pepper keys its existing hashes the first time it is given one; nobody has to
+  sign in again. It can't be undone or changed afterwards.
+- Outside Docker, set `ROCKGEL_LOGIN_PEPPER_FILE` to a file path. Without it the server stores plain SHA-256
+  hashes and logs a warning at start-up.
 
 ### Accounts and the IP address
 

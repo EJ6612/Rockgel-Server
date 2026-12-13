@@ -21,7 +21,8 @@ an account: a **username** you choose and a password (SRS R12). Viewers don't ne
 - We never ask for your email address, phone number or real name. Choose a username that doesn't identify
   you if you prefer.
 - **Your password never reaches the server.** Your device turns it into a key, and the server stores only a
-  one-way hash of that key. The same goes for your recovery code.
+  one-way hash of that key, scrambled again with a secret kept apart from the database. The same goes for
+  your recovery code.
 - Your account's **keyring** (the secrets that unlock your team's data and your backups) is stored encrypted
   with a key only your password or recovery code can open. The server can't read it.
 - If you lose both your password and your recovery code, nobody can get your account back, including us.
