@@ -46,12 +46,17 @@ const proxy = https.createServer(
   { key: fs.readFileSync(path.join(dir, "key.pem")), cert: fs.readFileSync(path.join(dir, "cert.pem")) },
   (req, res) => {
     const up = http.request(
-      { host: "127.0.0.1", port: UPSTREAM_PORT, method: req.method, path: req.url, headers: req.headers },
+      // A new connection for each request (agent: false), so a connection the server has closed is never reused.
+      { host: "127.0.0.1", port: UPSTREAM_PORT, method: req.method, path: req.url, headers: req.headers, agent: false },
       (upRes) => {
         res.writeHead(upRes.statusCode, upRes.headers);
         upRes.pipe(res);
       });
-    up.on("error", () => { res.writeHead(502); res.end(); });
+    up.on("error", (e) => {
+      if (e.code !== "ECONNREFUSED") console.error("proxy: " + req.method + " " + req.url + ": " + e.message); // refused: still starting
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
     req.pipe(up);
   });
 proxy.listen(PORTAL_PORT, "127.0.0.1");

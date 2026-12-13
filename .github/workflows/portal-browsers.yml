@@ -64,6 +64,9 @@ jobs:
           CI: "true"
           ROCKGEL_E2E_DATABASE_URL: postgres://rockgel:rockgel@localhost:5432/rockgel_e2e?sslmode=disable
         run: npx playwright test
+      - name: Show the end of the server log
+        if: failure()
+        run: tail -n 100 server.log || true
       - name: Keep the report, traces and server log
         if: failure()
         uses: actions/upload-artifact@v4

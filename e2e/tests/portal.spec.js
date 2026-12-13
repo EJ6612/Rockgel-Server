@@ -9,19 +9,34 @@ const crypto = require("crypto");
 // Every test fails on a console error or warning, or an uncaught error, other than the expected answers
 // to "is there a session?" and a wrong password (401). A CSP or Trusted Types violation shows up here. It
 // also fails if the browser asks for /favicon.ico: the pages carry their icon, as the CSP needs.
+// Messages from "debugger eval code" come from Playwright's own scripts in the page (Firefox warns when they
+// measure the page before it has loaded), not from the page's, so they don't count.
 const test = base.extend({
-  problems: [async ({ page }, use) => {
+  problems: [async ({ page }, use, testInfo) => {
     const problems = [];
+    const pending = new Map(); // requests not yet answered, printed if the test fails
     page.on("request", (r) => {
+      pending.set(r, Date.now());
       if (new URL(r.url()).pathname === "/favicon.ico") problems.push("request: " + r.url());
     });
+    page.on("requestfinished", (r) => pending.delete(r));
+    page.on("requestfailed", (r) => {
+      pending.delete(r);
+      console.log(`[${testInfo.project.name}] request failed: ${r.method()} ${r.url()}: ${r.failure()?.errorText}`);
+    });
     page.on("console", (m) => {
-      if ((m.type() === "error" || m.type() === "warning") && !/\b401\b/.test(m.text())) {
+      if ((m.type() === "error" || m.type() === "warning") && !/\b401\b/.test(m.text()) &&
+          !m.text().includes('file: "debugger eval code"')) {
         problems.push(m.type() + ": " + m.text());
       }
     });
     page.on("pageerror", (e) => problems.push("uncaught: " + e.message));
     await use(problems);
+    if (testInfo.status !== testInfo.expectedStatus) {
+      for (const [r, at] of pending) {
+        console.log(`[${testInfo.project.name}] unanswered after ${Date.now() - at} ms: ${r.method()} ${r.url()}`);
+      }
+    }
     expect(problems, "console errors and warnings").toEqual([]);
   }, { auto: true }],
 });
