@@ -4,6 +4,7 @@ package server
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -38,12 +39,15 @@ func cookieValue(t *testing.T, r resp) string {
 	return strings.TrimPrefix(strings.SplitN(sc, ";", 2)[0], sessionCookie+"=")
 }
 
+// portalIcon is the page's icon, a data: URL.
+var portalIcon = regexp.MustCompile(`<link rel="icon" href="data:image/svg\+xml,[^"<>]*">`)
+
 // wantPortalHeaders checks the security headers every portal answer has (docs/cloud-api.md, Web portal,
 // Security), exactly, so none can be weakened or dropped unnoticed.
 func wantPortalHeaders(t *testing.T, what string, r resp) {
 	t.Helper()
 	want := map[string]string{
-		"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; " +
+		"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; " +
 			"form-action 'self'; base-uri 'none'; frame-ancestors 'none'; " +
 			"require-trusted-types-for 'script'; trusted-types 'none'",
 		"Cross-Origin-Opener-Policy":   "same-origin",
@@ -79,6 +83,13 @@ func TestPortalPages(t *testing.T) {
 			t.Errorf("%s: Cache-Control %q", path, r.header.Get("Cache-Control"))
 		}
 		body := string(r.body)
+		// The icon is in the page (so nothing is fetched); its SVG names its namespace with an http:// URL,
+		// which is never loaded, so it is left out of the checks below.
+		icon := portalIcon.FindString(body)
+		if icon == "" {
+			t.Errorf("%s has no icon in the page", path)
+		}
+		body = strings.Replace(body, icon, "", 1)
 		for _, want := range []string{`href="/privacy"`, `href="/terms"`, DefaultAppLinks[0].URL} {
 			if !strings.Contains(body, want) {
 				t.Errorf("%s lacks %q", path, want)

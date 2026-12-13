@@ -124,8 +124,8 @@ func (s *Server) portalRoutes(serverRoute func(string, handler)) {
 // portalCSP: the pages load nothing from any other host and can't be framed (R12.8e). Trusted Types are
 // required and no policy may be made, so a script can't be injected through innerHTML, eval and the like:
 // portal.js builds pages with createElement and textContent only, and never needs one. Browsers without
-// Trusted Types ignore the last two directives.
-const portalCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; " +
+// Trusted Types ignore the last two directives. img-src data: is for the icon, which is in the page itself.
+const portalCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; " +
 	"form-action 'self'; base-uri 'none'; frame-ancestors 'none'; " +
 	"require-trusted-types-for 'script'; trusted-types 'none'"
 

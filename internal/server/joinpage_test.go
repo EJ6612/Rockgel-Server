@@ -55,11 +55,17 @@ func TestJoinPageIsServed(t *testing.T) {
 func TestJoinPageLoadsAndSendsNothing(t *testing.T) {
 	res, body := getJoinPage(t)
 	csp := res.Header.Get("Content-Security-Policy")
-	for _, want := range []string{"default-src 'none'", "connect-src 'none'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'none'"} {
+	for _, want := range []string{"default-src 'none'", "img-src data:;", "connect-src 'none'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'none'"} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("CSP %q lacks %q", csp, want)
 		}
 	}
+	// The one link is the icon, which is in the page itself, so nothing is fetched.
+	icon := `<link rel="icon" href="data:image/svg+xml,`
+	if strings.Count(body, "<link") != 1 || !strings.Contains(body, icon) {
+		t.Error("the page should have exactly one link: its icon, as a data: URL")
+	}
+	body = strings.Replace(body, icon, "", 1)
 	for _, bad := range []string{" src=", "<link", "@import", "url(", "<form", "<iframe", "<img", "fetch(", "XMLHttpRequest", "sendBeacon"} {
 		if strings.Contains(body, bad) {
 			t.Errorf("page contains %q", bad)
