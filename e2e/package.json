@@ -1,0 +1,12 @@
+{
+  "name": "rockgel-portal-e2e",
+  "private": true,
+  "description": "Browser checks of the web portal in Chromium, Firefox and WebKit (see README.md).",
+  "license": "AGPL-3.0-or-later",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
+  }
+}

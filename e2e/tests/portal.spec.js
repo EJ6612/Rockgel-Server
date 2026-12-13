@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The web portal (SRS R12.8) in a real browser: every page and action, with the security headers of
+// docs/cloud-api.md ("Web portal", "Security") in force. Each test makes its own account.
+const { test: base, expect } = require("@playwright/test");
+const { api, createAccount, b64 } = require("./helpers");
+const { PORTAL, OTHER_ORIGIN } = require("./config");
+const crypto = require("crypto");
+
+// Every test fails on a console error or warning, or an uncaught error, other than the expected answers
+// to "is there a session?" and a wrong password (401). A CSP or Trusted Types violation shows up here.
+const test = base.extend({
+  problems: [async ({ page }, use) => {
+    const problems = [];
+    page.on("console", (m) => {
+      if ((m.type() === "error" || m.type() === "warning") && !/\b401\b/.test(m.text())) {
+        problems.push(m.type() + ": " + m.text());
+      }
+    });
+    page.on("pageerror", (e) => problems.push("uncaught: " + e.message));
+    await use(problems);
+    expect(problems, "console errors and warnings").toEqual([]);
+  }, { auto: true }],
+});
+
+const main = (page) => page.locator("#main");
+
+async function signIn(page, account, { path = "/account", recovery = false } = {}) {
+  await page.goto(path);
+  await expect(main(page)).toContainText("Sign in to your Rockgel account");
+  await page.fill("#username", account.username);
+  if (recovery) {
+    await main(page).getByRole("button", { name: "Use recovery code instead" }).click();
+    await page.fill("#secret", account.recoveryCode.toLowerCase()); // typed loosely: dashes, lower case
+  } else {
+    await page.fill("#secret", account.password);
+  }
+  await main(page).getByRole("button", { name: "Sign in", exact: true }).click();
+}
+
+// confirm answers the password question a change asks before it happens.
+async function confirm(page, account, label) {
+  const form = page.locator("form.confirm");
+  await form.locator("input[type=password]").fill(account.password);
+  await form.getByRole("button", { name: label, exact: true }).click();
+}
+
+test("signs in, signs a device out and signs out", async ({ page, context }) => {
+  const account = await createAccount("Pw");
+  await signIn(page, account);
+  await expect(main(page)).toContainText("Devices");
+  await expect(main(page)).toContainText("Test phone");
+  await expect(main(page)).toContainText("web portal"); // this sign-in, in the history
+
+  await main(page).getByRole("button", { name: "Sign out", exact: true }).click();
+  await confirm(page, account, "Sign out Test phone");
+  await expect(main(page)).toContainText("No device is signed in.");
+  expect((await api("GET", "/v2/account", account.key)).status).toBe(401);
+
+  await page.locator("#signout").click();
+  await expect(main(page)).toContainText("Sign in to your Rockgel account");
+  await expect(page.locator("#nav")).toBeHidden();
+  expect(await context.cookies()).toEqual([]);
+  // The session is gone on the server too: a reload asks to sign in again.
+  await page.reload();
+  await expect(main(page)).toContainText("Sign in to your Rockgel account");
+});
+
+test("signs in with the recovery code", async ({ page }) => {
+  const account = await createAccount("Rc");
+  await signIn(page, account, { recovery: true });
+  await expect(main(page)).toContainText("Devices");
+});
+
+test("refuses a wrong password", async ({ page }) => {
+  const account = await createAccount("Wp");
+  await signIn(page, { ...account, password: "not the password" });
+  await expect(main(page).getByRole("alert")).toHaveText("wrong username or password");
+  await expect(main(page).getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+});
+
+test("waits for approval in the app", async ({ page }) => {
+  const account = await createAccount("Ap");
+  expect((await api("PUT", "/v2/account/settings", account.key, { requireApproval: true })).status).toBe(204);
+  await signIn(page, account);
+  await expect(main(page)).toContainText("Approve this sign-in in the app");
+  const shown = await main(page).locator(".code").textContent();
+
+  // The signed-in phone sees the same code, and approves.
+  const list = await api("GET", "/v2/account/approvals", account.key);
+  expect(list.body.approvals).toHaveLength(1);
+  expect(list.body.approvals[0].code).toBe(shown);
+  expect((await api("POST", "/v2/account/approvals/" + list.body.approvals[0].id, account.key, { approve: true })).status).toBe(204);
+  await expect(main(page)).toContainText("Devices"); // the page checks every 3 seconds
+});
+
+test("shows the teams and moves between pages", async ({ page }) => {
+  const account = await createAccount("Tm");
+  const mailbox = b64(crypto.randomBytes(32));
+  expect((await api("PUT", "/v2/mailboxes/" + mailbox, account.key, { kind: "group" })).status).toBe(201);
+  await signIn(page, account, { path: "/account/teams" });
+  await expect(main(page)).toContainText("Your wedding teams");
+  await expect(main(page)).toContainText("Team 1 (you're a partner)");
+
+  const nav = page.locator("#nav");
+  await nav.getByRole("link", { name: "Account" }).click();
+  await expect(main(page)).toContainText("Devices");
+  await expect(nav.getByRole("link", { name: "Account" })).toHaveAttribute("aria-current", "page");
+  await nav.getByRole("link", { name: "Delete" }).click();
+  await expect(main(page)).toContainText("Delete my team's data on the server");
+});
+
+test("deletes the backups, then the account", async ({ page, context }) => {
+  const account = await createAccount("Dl");
+  const upload = await api("POST", "/v2/backups", account.key, new Uint8Array([1, 2, 3]), { "Rockgel-Backup-Format": "1" });
+  expect(upload.status).toBe(201);
+  await signIn(page, account, { path: "/account/delete" });
+  await expect(main(page)).toContainText("Delete your data");
+
+  // A wrong password changes nothing.
+  await main(page).getByRole("button", { name: "Delete my backups" }).click();
+  await confirm(page, { ...account, password: "not the password" }, "Delete my backups");
+  await expect(page.locator("form.confirm").getByRole("alert")).toHaveText("wrong password");
+  expect((await api("GET", "/v2/backups", account.key)).body.backups).toHaveLength(1);
+
+  await confirm(page, account, "Delete my backups");
+  await expect(main(page)).toContainText("Your cloud backups were deleted.");
+  expect((await api("GET", "/v2/backups", account.key)).body.backups).toHaveLength(0);
+
+  await page.locator("#nav").getByRole("link", { name: "Delete" }).click();
+  await main(page).getByRole("button", { name: "Delete my account" }).click();
+  await confirm(page, account, "Delete my account");
+  await expect(main(page)).toContainText("Your account was deleted");
+  expect((await api("GET", "/v2/account", account.key)).status).toBe(401);
+  expect(await context.cookies()).toEqual([]);
+});
+
+test("the privacy policy and terms of use need no script", async ({ browser }) => {
+  const context = await browser.newContext({ javaScriptEnabled: false, ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  await page.goto(PORTAL + "/privacy");
+  await expect(page.locator("h1")).toContainText("What the Rockgel server stores");
+  await page.goto(PORTAL + "/terms");
+  await expect(page.locator("h1")).not.toBeEmpty();
+  await context.close();
+});
+
+test("Trusted Types refuse injected HTML where the browser has them", async ({ page, problems }) => {
+  await page.goto("/account");
+  await expect(main(page)).toContainText("Sign in to your Rockgel account");
+  const result = await page.evaluate(() => {
+    if (!window.trustedTypes) return "not supported";
+    try {
+      document.createElement("div").innerHTML = "<b>injected</b>";
+      return "allowed";
+    } catch (e) {
+      return e.name;
+    }
+  });
+  test.info().annotations.push({ type: "Trusted Types", description: result });
+  expect(["TypeError", "not supported"]).toContain(result);
+  problems.length = 0; // the refusal is reported on the console, on purpose
+});
+
+test("a page on another site that opens the portal gets no handle on it", async ({ page }) => {
+  // OTHER_ORIGIN is the same server under another name, so another origin.
+  await page.goto(OTHER_ORIGIN + "/v2/info");
+  const check = (url) => page.evaluate(async (u) => {
+    const w = window.open(u);
+    await new Promise((r) => setTimeout(r, 3000));
+    const severed = w === null || w.closed;
+    if (!severed) w.close();
+    return severed;
+  }, url);
+  expect(await check(PORTAL + "/privacy"), "the portal (Cross-Origin-Opener-Policy)").toBe(true);
+  // A page without the header keeps the handle, which shows the check above can fail.
+  expect(await check(PORTAL + "/v2/info"), "a page without the header").toBe(false);
+});

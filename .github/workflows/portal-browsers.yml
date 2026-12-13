@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The web portal in Chromium, Firefox and WebKit (e2e/, README "Browser checks of the web portal"). Runs when
+# anything the portal is built from or calls could have changed (keep both path lists the same); the Go tests
+# in test.yml run on every push.
+name: Portal in browsers
+on:
+  push:
+    paths:
+      - "internal/server/**"
+      - "cmd/rockgel-server/**"
+      - "docs/privacy-server.md"
+      - "docs/terms-of-use.md"
+      - "go.mod"
+      - "go.sum"
+      - "e2e/**"
+      - ".github/workflows/portal-browsers.yml"
+  pull_request:
+    paths:
+      - "internal/server/**"
+      - "cmd/rockgel-server/**"
+      - "docs/privacy-server.md"
+      - "docs/terms-of-use.md"
+      - "go.mod"
+      - "go.sum"
+      - "e2e/**"
+      - ".github/workflows/portal-browsers.yml"
+  workflow_dispatch:
+jobs:
+  browsers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: rockgel
+          POSTGRES_PASSWORD: rockgel
+          POSTGRES_DB: rockgel_e2e
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U rockgel" --health-interval 5s --health-retries 20
+    defaults:
+      run:
+        working-directory: e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - name: Install the checks
+        run: npm ci
+      - name: Install the browsers
+        run: npx playwright install --with-deps chromium firefox webkit
+      - name: Build the server
+        working-directory: .
+        run: go build ./cmd/rockgel-server
+      - name: Run the checks
+        env:
+          CI: "true"
+          ROCKGEL_E2E_DATABASE_URL: postgres://rockgel:rockgel@localhost:5432/rockgel_e2e?sslmode=disable
+        run: npx playwright test
+      - name: Keep the report, traces and server log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: portal-browser-checks
+          path: |
+            e2e/playwright-report/
+            e2e/test-results/
+            e2e/server.log
+          retention-days: 14
