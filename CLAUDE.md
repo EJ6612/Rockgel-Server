@@ -12,3 +12,26 @@ branch has 11 commits, so the version becomes 0.4.11.
   that, run the script again before the pull request is merged.
 - Change the major or minor number only when the user asks. `APIVersion` is separate: raise it only for a
   change that would break existing apps.
+
+## Web portal browser checks
+
+The web portal and the invite page have browser checks in `e2e/` (README, "Browser checks of the web
+portal"), run by `.github/workflows/portal-browsers.yml` in Chromium, Firefox and WebKit. Keep them in step
+with the pages, in the same pull request as the change:
+
+- **What counts as a change:** `internal/server/portal.go`, `internal/server/joinpage.go`, anything in
+  `internal/server/portal/` or `internal/server/joinpage/` (page, script, styles), the portal and invite page
+  sections of `docs/cloud-api.md`, and server behaviour the portal relies on (sign-in, approvals, the account,
+  devices, backups and teams calls, the served policy pages).
+- **New page, action or message:** add a test for it in `e2e/tests/portal.spec.js`.
+- **Changed or removed page, action or wording:** update or remove the tests that use it. The tests find
+  elements by their text, so a reworded button or heading needs the test changed with it.
+- **Changed security headers:** update `wantPortalHeaders` in `internal/server/portal_test.go` (or the invite
+  page's checks in `joinpage_test.go`), the header descriptions in `docs/cloud-api.md`, and any browser check of that header's effect. If portal.js starts needing a
+  Trusted Types sink, change the code instead of loosening the policy.
+- **New served path or file the portal depends on:** add it to the `paths` lists (both of them) in
+  `portal-browsers.yml`.
+- Run the checks before pushing, at least `npx playwright test --project=chromium` where only Chromium is
+  available, and say in the pull request which browsers ran locally. CI runs all three.
+- Never skip, loosen or delete a check to get a green run. If a check fails, find out whether the portal or
+  the check is wrong and fix that.

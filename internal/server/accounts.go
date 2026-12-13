@@ -372,7 +372,8 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) error {
 				wrapped_recovery, keyring, keyring_version, created_on, last_used_on)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $9)
 			ON CONFLICT (username_lower) DO NOTHING`,
-			id, req.Username, strings.ToLower(req.Username), loginHash, recoveryHash, wrappedP, wrappedR, keyring, s.today())
+			id, req.Username, strings.ToLower(req.Username), keyedHash(s.pepper, loginHash), keyedHash(s.pepper, recoveryHash),
+			wrappedP, wrappedR, keyring, s.today())
 		if err != nil {
 			return err
 		}
@@ -480,7 +481,7 @@ func (s *Server) checkSignIn(ctx context.Context, tx pgx.Tx, username, loginKey,
 	if recovery {
 		want = a.recoveryHash
 	}
-	if subtle.ConstantTimeCompare(sum256(key), want) != 1 {
+	if subtle.ConstantTimeCompare(keyedHash(s.pepper, sum256(key)), want) != 1 {
 		return fail()
 	}
 	return a, recovery, nil
@@ -497,7 +498,7 @@ func (s *Server) checkProof(a *account, p proof, recoveryAllowed bool) error {
 		text, want = p.RecoveryLoginKey, a.recoveryHash
 	}
 	key, ok := decode(text, keyBytes)
-	if !ok || subtle.ConstantTimeCompare(sum256(key), want) != 1 {
+	if !ok || subtle.ConstantTimeCompare(keyedHash(s.pepper, sum256(key)), want) != 1 {
 		s.userFails.add(a.lower)
 		return apiErr(http.StatusUnauthorized, "wrong password")
 	}
@@ -823,7 +824,7 @@ func (s *Server) putPassword(w http.ResponseWriter, r *http.Request) error {
 		if err := s.checkProof(a, req.proof, true); err != nil {
 			return err
 		}
-		_, err = exec(ctx, tx, "UPDATE accounts SET login_hash = $1, wrapped_password = $2 WHERE id = $3", newHash, wrapped, a.id)
+		_, err = exec(ctx, tx, "UPDATE accounts SET login_hash = $1, wrapped_password = $2 WHERE id = $3", keyedHash(s.pepper, newHash), wrapped, a.id)
 		return err
 	})
 }
@@ -842,7 +843,7 @@ func (s *Server) putRecovery(w http.ResponseWriter, r *http.Request) error {
 		if err := s.checkProof(a, req.proof, false); err != nil {
 			return err
 		}
-		_, err = exec(ctx, tx, "UPDATE accounts SET recovery_hash = $1, wrapped_recovery = $2 WHERE id = $3", newHash, wrapped, a.id)
+		_, err = exec(ctx, tx, "UPDATE accounts SET recovery_hash = $1, wrapped_recovery = $2 WHERE id = $3", keyedHash(s.pepper, newHash), wrapped, a.id)
 		return err
 	})
 }

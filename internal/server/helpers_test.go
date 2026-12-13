@@ -87,28 +87,51 @@ func generous(cfg Config) Config {
 	if cfg.SignInsPerIPMinute == 0 {
 		cfg.SignInsPerIPMinute = 10_000
 	}
+	if cfg.LoginPepper == nil {
+		cfg.LoginPepper = testPepper
+	}
 	return cfg
 }
+
+// testPepper is the login pepper the tests use, so every account test goes through the keyed hashes.
+var testPepper = bytes.Repeat([]byte{0x5a}, PepperBytes)
 
 // newEnvWith is newEnv with other settings.
 func newEnvWith(t *testing.T, requestsPerMinute int, cfg Config) *testEnv {
 	t.Helper()
+	return startEnv(t, requestsPerMinute, generous(cfg))
+}
+
+// startEnv empties the database, prepares cfg's login pepper and starts a server with exactly cfg.
+func startEnv(t *testing.T, requestsPerMinute int, cfg Config) *testEnv {
+	t.Helper()
 	p := testPool(t)
 	if _, err := p.Exec(context.Background(),
 		"TRUNCATE invites, messages, mailbox_readers, mailbox_grants, mailboxes, backups, access_keys, "+
-			"sign_ins, approvals, portal_sessions, accounts; "+
+			"sign_ins, approvals, portal_sessions, accounts, server_settings; "+
 			"SELECT lo_unlink(oid) FROM pg_largeobject_metadata"); err != nil {
 		t.Fatal(err)
 	}
-	clock := &testClock{now: time.Date(2027, 4, 17, 12, 0, 0, 0, time.UTC)}
 	if requestsPerMinute == 0 {
 		requestsPerMinute = 100_000
 	}
+	e := &testEnv{t: t, clock: &testClock{now: time.Date(2027, 4, 17, 12, 0, 0, 0, time.UTC)}, pool: p}
+	e.restart(requestsPerMinute, cfg)
+	return e
+}
+
+// restart prepares cfg's login pepper on the same database, as the server does at start-up, then serves
+// with a new server made from cfg. The database and clock are kept.
+func (e *testEnv) restart(requestsPerMinute int, cfg Config) {
+	e.t.Helper()
+	if err := PrepareLoginPepper(context.Background(), e.pool, cfg.LoginPepper); err != nil {
+		e.t.Fatal(err)
+	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s := New(p, generous(cfg), clock.Now, NewRateLimiter(requestsPerMinute, clock.Now), log)
+	s := New(e.pool, cfg, e.clock.Now, NewRateLimiter(requestsPerMinute, e.clock.Now), log)
 	ts := httptest.NewServer(s.Handler())
-	t.Cleanup(ts.Close)
-	return &testEnv{t: t, url: ts.URL, clock: clock, pool: p}
+	e.t.Cleanup(ts.Close)
+	e.url = ts.URL
 }
 
 func newKey() string           { return encode(randomBytes(32)) }

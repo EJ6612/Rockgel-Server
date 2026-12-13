@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 "use strict";
 // The invite's secret is in the address after the "#", which browsers never send to a server (R11.6d).
 // This script reads it here and hands it to the app; it sends nothing anywhere (the page's CSP forbids it).

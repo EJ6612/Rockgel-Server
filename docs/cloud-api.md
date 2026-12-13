@@ -45,9 +45,16 @@ username, so a device can derive both keys before it has talked to the server. P
 into Android (javax.crypto), iOS (CommonCrypto) and every browser (Web Crypto), so the web portal can sign in
 without loading any code from elsewhere; 600,000 iterations follows OWASP's guidance for it.
 
-The server stores only `SHA-256(loginKey)`. Since a copy of the database still lets someone test password
-guesses at the cost of the PBKDF2 step, the apps require a password of at least 10 characters that isn't on
-their list of common passwords (R12.2a).
+The server never stores the login key, or even `SHA-256(loginKey)` as sent when the account is made. It
+stores `HMAC-SHA256(pepper, "rockgel/login-hash" || SHA-256(loginKey))`, where the **pepper** is a secret of
+at least 32 random bytes kept in a file outside the database (`ROCKGEL_LOGIN_PEPPER_FILE`). A copy of the
+database alone then can't be used to test password guesses; someone with the pepper file as well could test
+them at the cost of the PBKDF2 step, so the apps also require a password of at least 10 characters that isn't
+on their list of common passwords (R12.2a). The pepper changes nothing for devices: they send the same values.
+
+A server run without a pepper stores `SHA-256(loginKey)`. The first time it is given one, it keys every
+stored hash at start-up, and from then on it refuses to start without the same pepper; the database holds an
+HMAC of a fixed label under the pepper (`server_settings.login_pepper_check`) to tell.
 
 The recovery code (R12.3c) works the same way: 24 characters in the form of the backup recovery code (R10.5),
 with spaces and dashes removed and in upper case, then:
@@ -163,7 +170,7 @@ answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` 
 {
   "service": "rockgel-server",
   "apiVersion": 2,
-  "serverVersion": "0.2.31",
+  "serverVersion": "0.2.41",
   "maxBackupBytes": 33554432,
   "maxMessageBytes": 4194304,
   "backupsKept": 3,
@@ -196,8 +203,9 @@ browser, says which role the invite is for, and offers:
 A link with no `#v2.` part, or a malformed one, shows a message asking for the whole link again.
 
 The page loads nothing from any host and can't send anything: its `Content-Security-Policy` is
-`default-src 'none'`, with only its own inline script and style allowed by hash, and `connect-src`,
-`form-action`, `base-uri` and `frame-ancestors` all `'none'`. It also sends `Referrer-Policy: no-referrer`
+`default-src 'none'`, with only its own inline script and style allowed by hash, `img-src data:` for its icon
+(which is in the page, so browsers don't fetch `/favicon.ico`), and `connect-src`, `form-action`, `base-uri` and
+`frame-ancestors` all `'none'`. It also sends `Referrer-Policy: no-referrer`
 and `X-Robots-Tag: noindex`. No universal links (Apple) or App Links (Google) are used, so the server serves
 no `apple-app-site-association` or `assetlinks.json` file, and neither company checks the address.
 
@@ -613,9 +621,23 @@ Each choice asks for the password again in the page, which sends the login key:
 
 ### Security
 
-The pages load nothing from any other host. Their `Content-Security-Policy` is `default-src 'none'`, with
-`script-src`, `style-src`, `connect-src` and `form-action` set to `'self'`, and `base-uri` and
-`frame-ancestors` set to `'none'`. They also send `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex`.
+The pages load nothing from any other host. Every portal answer (pages, assets and calls, errors included)
+has these headers:
+
+| Header | Value | Why |
+|---|---|---|
+| `Content-Security-Policy` | `default-src 'none'`; `script-src`, `style-src`, `connect-src` and `form-action` `'self'`; `img-src data:`; `base-uri` and `frame-ancestors` `'none'`; `require-trusted-types-for 'script'`; `trusted-types 'none'` | Nothing from other hosts, no framing, an icon only from the page itself (so browsers don't fetch `/favicon.ico`), and no script injected through `innerHTML`, `eval` and the like. `portal.js` builds pages with `createElement` and `textContent` only, so it needs no Trusted Types policy, and none may be made. Browsers without Trusted Types ignore the last two directives |
+| `Cross-Origin-Opener-Policy` | `same-origin` | A page on another site that opens the portal gets no handle on its window |
+| `Cross-Origin-Resource-Policy` | `same-origin` | Other sites can't load the portal's pages, script or answers |
+| `Permissions-Policy` | `accelerometer`, `camera`, `geolocation`, `gyroscope`, `magnetometer`, `microphone`, `payment` and `usb` all `()` | Features the portal never uses are off |
+| `Referrer-Policy` | `no-referrer` | Links never pass on the portal's address |
+| `X-Content-Type-Options` | `nosniff` | Files are used only as the type they're sent as |
+| `X-Robots-Tag` | `noindex` | Search engines don't list the pages |
+
+Signing out and deleting the account also send `Clear-Site-Data: "cache", "storage"`, so the browser forgets
+what it kept from the portal; the session cookie is removed by `Set-Cookie` as well, which works where that
+header isn't known.
+
 Every request that changes something needs the session cookie and a `Rockgel-Portal: 1` header, which a form
 on another site can't add.
 
