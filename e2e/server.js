@@ -32,6 +32,9 @@ const server = spawn("go", ["run", "./cmd/rockgel-server"], {
       "postgres://rockgel:rockgel@localhost:5432/rockgel_e2e?sslmode=disable",
     ROCKGEL_ADDR: "127.0.0.1:" + UPSTREAM_PORT,
     ROCKGEL_POW_BITS: "8",
+    // Signing in goes through keyed login hashes, as on a real server. The file is kept between local
+    // runs, since a database that has used a pepper needs the same one again.
+    ROCKGEL_LOGIN_PEPPER_FILE: path.join(__dirname, "login-pepper"),
     ROCKGEL_ACCOUNTS_PER_IP_HOUR: "100000",
     ROCKGEL_SIGN_INS_PER_IP_MINUTE: "100000",
     ROCKGEL_FAILED_SIGN_INS_PER_HOUR: "100000",

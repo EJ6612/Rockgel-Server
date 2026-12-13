@@ -6,3 +6,4 @@
 /e2e/test-results/
 /e2e/playwright-report/
 /e2e/server.log
+/e2e/login-pepper
