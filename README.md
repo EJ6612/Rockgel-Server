@@ -273,7 +273,8 @@ go test ./...
 
 `e2e/` drives the portal in Chromium, Firefox and WebKit with [Playwright](https://playwright.dev): signing
 in with the password, the recovery code and approval, every page, signing a device out, deleting, and the
-security headers at work (Trusted Types, Cross-Origin-Opener-Policy). Each test makes its own account. GitHub
+security headers at work (Trusted Types, Cross-Origin-Opener-Policy, no console errors), and the invite page.
+Each test makes its own account. GitHub
 Actions runs them (`.github/workflows/portal-browsers.yml`) whenever the server code, the served policies or
 the checks change.
 

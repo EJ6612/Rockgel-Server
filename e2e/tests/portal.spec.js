@@ -7,10 +7,14 @@ const { PORTAL, OTHER_ORIGIN } = require("./config");
 const crypto = require("crypto");
 
 // Every test fails on a console error or warning, or an uncaught error, other than the expected answers
-// to "is there a session?" and a wrong password (401). A CSP or Trusted Types violation shows up here.
+// to "is there a session?" and a wrong password (401). A CSP or Trusted Types violation shows up here. It
+// also fails if the browser asks for /favicon.ico: the pages carry their icon, as the CSP needs.
 const test = base.extend({
   problems: [async ({ page }, use) => {
     const problems = [];
+    page.on("request", (r) => {
+      if (new URL(r.url()).pathname === "/favicon.ico") problems.push("request: " + r.url());
+    });
     page.on("console", (m) => {
       if ((m.type() === "error" || m.type() === "warning") && !/\b401\b/.test(m.text())) {
         problems.push(m.type() + ": " + m.text());
@@ -174,4 +178,33 @@ test("a page on another site that opens the portal gets no handle on it", async 
   expect(await check(PORTAL + "/privacy"), "the portal (Cross-Origin-Opener-Policy)").toBe(true);
   // A page without the header keeps the handle, which shows the check above can fail.
   expect(await check(PORTAL + "/v2/info"), "a page without the header").toBe(false);
+});
+
+// The invite page (R11.8f), which shares the server's origin. It reads the invite from after the "#".
+test.describe("the invite page", () => {
+  const secret = b64(crypto.randomBytes(32)); // 43 characters, as in a real invite
+
+  test("hands a viewer's invite to the app", async ({ page }) => {
+    await page.goto("/join#v2.viewer." + secret);
+    await expect(page.locator("#ok")).toBeVisible();
+    await expect(page.locator("#role")).toHaveText("a viewer");
+    await expect(page.locator("#no-account")).toBeVisible();
+    await expect(page.locator("#account")).toBeHidden();
+    await expect(page.locator("#bad")).toBeHidden();
+    await expect(page.locator("#open")).toHaveAttribute("href",
+      "rockgel://join/v2?server=" + encodeURIComponent(PORTAL) + "&r=viewer&s=" + secret);
+  });
+
+  test("says a partner needs an account", async ({ page }) => {
+    await page.goto("/join#v2.partner." + secret);
+    await expect(page.locator("#role")).toHaveText("a partner");
+    await expect(page.locator("#account")).toBeVisible();
+    await expect(page.locator("#no-account")).toBeHidden();
+  });
+
+  test("asks for the whole link when it is incomplete", async ({ page }) => {
+    await page.goto("/join#v2.partner." + secret.slice(0, 20));
+    await expect(page.locator("#bad")).toBeVisible();
+    await expect(page.locator("#ok")).toBeHidden();
+  });
 });
