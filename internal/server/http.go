@@ -36,7 +36,8 @@ type Server struct {
 	portal    *portal  // the web portal (portal.go)
 	log       *slog.Logger
 
-	// Accounts (accounts.go).
+	// Accounts (accounts.go). pepper keys the stored login and recovery key hashes (pepper.go); nil for none.
+	pepper     []byte
 	ipHeader   string
 	powBits    int
 	challenges challenges
@@ -70,6 +71,7 @@ func New(pool *pgxpool.Pool, cfg Config, now func() time.Time, limiter *RateLimi
 		portal:    newPortal(cfg, log),
 		log:       log,
 
+		pepper:     cfg.LoginPepper,
 		ipHeader:   cfg.ClientIPHeader,
 		powBits:    or(cfg.PowBits, DefaultPowBits),
 		ipAccounts: newLimiter(or(cfg.AccountsPerIPHour, AccountsPerIPHour), time.Hour, now, "too many new accounts from this address; try again later"),

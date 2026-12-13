@@ -37,6 +37,11 @@ type Config struct {
 	AccountsPerIPHour    int
 	SignInsPerIPMinute   int
 	FailedSignInsPerHour int
+	// The file holding the login pepper (pepper.go), made with a new random pepper if it doesn't exist; from
+	// ROCKGEL_LOGIN_PEPPER_FILE. Empty means none. Keep it, and back it up, apart from the database: the
+	// stored login hashes can't be checked without it. LoginPepper is the pepper read from it at start-up.
+	LoginPepperFile string
+	LoginPepper     []byte
 
 	// The server's privacy policy and terms of use, as Markdown files; empty for the ones built in
 	// (docs/privacy-server.md, docs/terms-of-use.md). Whoever runs a modified server sets their own.
@@ -90,6 +95,7 @@ func ConfigFromEnv() Config {
 		AccountsPerIPHour:    envInt("ROCKGEL_ACCOUNTS_PER_IP_HOUR", AccountsPerIPHour, 1, 1_000_000),
 		SignInsPerIPMinute:   envInt("ROCKGEL_SIGN_INS_PER_IP_MINUTE", SignInsPerIPMinute, 1, 1_000_000),
 		FailedSignInsPerHour: envInt("ROCKGEL_FAILED_SIGN_INS_PER_HOUR", FailedSignInsPerHour, 1, 1_000_000),
+		LoginPepperFile:      env("ROCKGEL_LOGIN_PEPPER_FILE", ""),
 		PrivacyFile:          env("ROCKGEL_PRIVACY_FILE", ""),
 		TermsFile:            env("ROCKGEL_TERMS_FILE", ""),
 		AppLinks:             ParseAppLinks(os.Getenv("ROCKGEL_APP_LINKS")),

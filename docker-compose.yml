@@ -65,6 +65,12 @@ services:
       ROCKGEL_APP_LINKS: ${ROCKGEL_APP_LINKS:-}
       ROCKGEL_PRIVACY_FILE: ${ROCKGEL_PRIVACY_FILE:-}
       ROCKGEL_TERMS_FILE: ${ROCKGEL_TERMS_FILE:-}
+      # The login pepper, made on first start (docs/cloud-api.md, "Keys made from the password"). It is kept
+      # apart from the database, so a copy of the database alone can't be used to test passwords. Back it up
+      # separately from database dumps: without it nobody can sign in. See README, "The login pepper".
+      ROCKGEL_LOGIN_PEPPER_FILE: /secrets/login-pepper
+    volumes:
+      - server-secrets:/secrets
     mem_limit: 128m
     depends_on:
       db: { condition: service_healthy }
@@ -97,5 +103,6 @@ networks:
 
 volumes:
   db-data: {}
+  server-secrets: {}
   caddy-data: {}
   caddy-config: {}
