@@ -14,7 +14,11 @@ const crypto = require("crypto");
 const test = base.extend({
   problems: [async ({ page }, use, testInfo) => {
     const problems = [];
-    const pending = new Map(); // requests not yet answered, printed if the test fails
+    // Requests not yet answered, and requests the browser reports as failed: printed if the test fails.
+    // (Chromium can report a request as aborted after its answer arrived, when the test proxy closes the
+    // connection, so on their own they mean nothing.)
+    const pending = new Map();
+    const failed = [];
     page.on("request", (r) => {
       pending.set(r, Date.now());
       if (new URL(r.url()).pathname === "/favicon.ico") problems.push("request: " + r.url());
@@ -22,7 +26,7 @@ const test = base.extend({
     page.on("requestfinished", (r) => pending.delete(r));
     page.on("requestfailed", (r) => {
       pending.delete(r);
-      console.log(`[${testInfo.project.name}] request failed: ${r.method()} ${r.url()}: ${r.failure()?.errorText}`);
+      failed.push(`${r.method()} ${r.url()}: ${r.failure()?.errorText}`);
     });
     page.on("console", (m) => {
       if ((m.type() === "error" || m.type() === "warning") && !/\b401\b/.test(m.text()) &&
@@ -36,6 +40,7 @@ const test = base.extend({
       for (const [r, at] of pending) {
         console.log(`[${testInfo.project.name}] unanswered after ${Date.now() - at} ms: ${r.method()} ${r.url()}`);
       }
+      for (const f of failed) console.log(`[${testInfo.project.name}] request failed: ${f}`);
     }
     expect(problems, "console errors and warnings").toEqual([]);
   }, { auto: true }],
