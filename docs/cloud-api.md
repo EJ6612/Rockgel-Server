@@ -16,6 +16,10 @@ used alone or only in a Wi-Fi-only team never contacts the server.
 
 Version 2 replaces version 1, which had no accounts. Version 1 was never released, so nothing moves across.
 
+**Team cloud.** Each group's [team cloud](#team-cloud-r117) (SRS R11.7, revision 19), one shared, encrypted
+copy of the plan that the server backs up daily, replaces each account's own cloud backups. The server code
+doesn't implement it yet: it still serves `/v2/backups` and the portal's "Delete my backups".
+
 ## Conventions
 
 - **HTTPS only.** Plain HTTP connections are closed without a response.
@@ -68,8 +72,9 @@ recoveryUnlock   = HKDF(rmaster, "rockgel/account/recovery-unlock")
 ### The keyring
 
 Each account has an **account key** `A`: 32 random bytes made by the device that created the account. `A`
-encrypts the account's **keyring**, which holds its team secrets, identity keys and backup key
-([sync-protocol.md](sync-protocol.md#the-keyring)). The server stores:
+encrypts the account's **keyring**, which holds its team secrets (with the earlier group secrets still needed
+to open the team cloud's backups) and its identity keys ([sync-protocol.md](sync-protocol.md#the-keyring)).
+The server stores:
 
 - `keyring`: `0x01 || nonce || AES-GCM(A, nonce, keyring JSON, aad = "rockgel/keyring/v1")`;
 - `wrappedByPassword`: `0x01 || nonce || AES-GCM(unlockKey, nonce, A, aad = "rockgel/account-key/password")`;
@@ -104,7 +109,7 @@ Each device makes its own device key from a secret that never leaves it
 
 | Kind | Belongs to | Made by | Can use |
 |---|---|---|---|
-| **Account device** | An account | Creating the account or signing in on a device (below) | Everything its account can use: the account's mailbox grants, inbox, backups, keyring, devices and approvals |
+| **Account device** | An account | Creating the account or signing in on a device (below) | Everything its account can use: the account's mailbox grants (and with them its teams' team clouds), inbox, keyring, devices and approvals |
 | **Viewer device** | Nothing else | A viewer's device, when it creates its inbox or a partner grants it access | Only the mailboxes granted to that key |
 
 A viewer device key is forgotten as soon as it has no access to any mailbox, so a removed viewer gets `401`.
@@ -121,15 +126,15 @@ be signed out without touching the others (R12.4e).
 | New accounts per IP address | 5 an hour | `429` |
 | Sign-in attempts per IP address | 20 a minute | `429` |
 | Failed sign-ins per username | 10 an hour; then that username can't sign in until the hour is over | `429` |
-| Backup size | 32 MiB (33,554,432 bytes) | `413 Content Too Large` |
+| Team cloud size | 32 MiB (33,554,432 bytes) | `413 Content Too Large` |
 | Sync message size | 4 MiB | `413 Content Too Large` |
 | Keyring size | 256 KiB | `413 Content Too Large` |
 | Join request or approval size | 64 KiB | `413 Content Too Large` |
-| Backups kept per account | 3 newest | Older ones are deleted on upload |
+| Team cloud backups kept | 3 newest per team cloud, one for each day it changed | Older ones are deleted |
 | Devices per account | 20 | `409` |
 | Messages per fetch | 100, and about 1 MiB (always at least one message) | `more: true` in the answer |
-| Data stored on the whole server | Set by whoever runs it (`ROCKGEL_MAX_STORAGE_MB`), so the disk never fills | `507 Insufficient Storage` on uploads, sends, new accounts and invite requests or approvals; reading and deleting still work |
-| Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a backup | The connection is closed |
+| Data stored on the whole server | Set by whoever runs it (`ROCKGEL_MAX_STORAGE_MB`), so the disk never fills | `507 Insufficient Storage` on team cloud updates, sends, new accounts and invite requests or approvals; reading and deleting still work |
+| Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a team cloud or one of its backups | The connection is closed |
 
 The limits by IP address and username can be changed by whoever runs the server, with
 `ROCKGEL_ACCOUNTS_PER_IP_HOUR`, `ROCKGEL_SIGN_INS_PER_IP_MINUTE` and `ROCKGEL_FAILED_SIGN_INS_PER_HOUR`. They
@@ -144,7 +149,8 @@ this repository, which sets it to the connecting address and drops any the clien
 | Accounts: username, hashes of the login and recovery keys, the encrypted keyring and account key, the approval setting, the day of sign-up and of last use | When the account is deleted (at once, R12.7), or unused for 12 months, with everything below that belongs to it |
 | Devices: id, name, platform, hash of the device key, the day it signed in and was last used | When it signs out or is signed out, when its account is deleted, or unused for 6 months |
 | Sign-in history: time, IP address, and the device or "web portal" | After 30 days |
-| Backups | All but the 3 newest per account; all of them when the account is deleted |
+| Team cloud | With its group mailbox |
+| Team cloud backups | All but the 3 newest per team cloud; all of them with the group mailbox |
 | Mailboxes, their grants and readers | When deleted by an owner, when their last owner's account is deleted, or unused for 6 months |
 | Messages | When every registered reader has acknowledged them, or after 30 days |
 | Invites | When the joiner confirms the welcome, when declined or cancelled, an hour after the welcome was first collected, or 72 hours after creation |
@@ -170,10 +176,10 @@ answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` 
 {
   "service": "rockgel-server",
   "apiVersion": 2,
-  "serverVersion": "0.2.42",
-  "maxBackupBytes": 33554432,
+  "serverVersion": "0.2.44",
+  "maxCloudBytes": 33554432,
   "maxMessageBytes": 4194304,
-  "backupsKept": 3,
+  "cloudBackupsKept": 3,
   "requestsPerMinute": 60,
   "source": "https://github.com/ej6612/rockgel-server",
   "portal": "https://rockgel.ej6612.dev/account",
@@ -329,8 +335,8 @@ Body: `{"currentLoginKey"}`. Deletes, at once and with no way back:
 
 - the account, its keyring, wrapped keys, settings and sign-in history;
 - every device of the account, its personal inbox and its pending approvals;
-- every backup of the account;
-- every mailbox grant of the account. A mailbox left with no owner is deleted with its messages.
+- every mailbox grant of the account. A mailbox left with no owner is deleted with its messages, and a group
+  mailbox with its team cloud and backups.
 
 `204 No Content`; `401` if the password is wrong. The account's teams learn of it from the
 [member list](#get-v2mailboxesmailboxmembers-who-may-use-a-mailbox), and a remaining partner's device replaces
@@ -350,39 +356,6 @@ request when its user opens the app or the account screen.
 
 Body: `{"approve": true | false}`. The user approves only once the code matches the one on the device or page
 asking to sign in. `204`; `410` if it already expired.
-
----
-
-## Backups (R11.7)
-
-All need an account device key: backups belong to the account, so every device signed into it can list and
-restore them. A viewer device key gets `403`. The backup file is encrypted on the device with the account's
-backup key, from the keyring, before it is uploaded (R11.7h); the server never decrypts it.
-
-### `POST /v2/backups`: upload
-
-Body: the encrypted backup file, `Content-Type: application/octet-stream`. Header
-`Rockgel-Backup-Format: <integer>` gives the backup format version (R10.3).
-
-| Status | Meaning |
-|---|---|
-| `201 Created` | `{"id", "createdAt", "sizeBytes", "formatVersion", "device"}`, where `device` is the uploading device's name |
-| `400` | Missing format header, or empty body |
-| `413` | Over 32 MiB |
-| `507` | The server is full (see Limits); try again later |
-
-### `GET /v2/backups`: list
-
-`200 OK` with `{"backups": [{"id", "createdAt", "sizeBytes", "formatVersion", "device"}, ...]}`, newest first.
-
-### `GET /v2/backups/{id}`: download
-
-`200 OK` with the file as `application/octet-stream` and the `Rockgel-Backup-Format` header. `404` if the
-account has no such backup.
-
-### `DELETE /v2/backups/{id}` and `DELETE /v2/backups`: delete one, or all (R11.7d, R12.7e)
-
-`204 No Content`, or `404` for an unknown id.
 
 ---
 
@@ -432,8 +405,8 @@ exists with another owner or kind.
 
 ### `DELETE /v2/mailboxes/{mailbox}`: delete (owner)
 
-Deletes the mailbox with its messages, grants and readers. Viewer device keys left with no grant are forgotten.
-`204 No Content`.
+Deletes the mailbox with its messages, grants and readers, and a group mailbox with its team cloud and
+backups too. Viewer device keys left with no grant are forgotten. `204 No Content`.
 
 ### `PUT /v2/mailboxes/{mailbox}/grants/accounts/{accountId}` and `.../grants/keys/{keyHash}`: grant access (owner)
 
@@ -499,6 +472,88 @@ Nothing else is returned: no sender and no time.
 Body: `{"reader": "<reader id>", "upTo": <seq>}`. Records that this reader has every message up to `upTo`,
 then deletes messages every reader has. Only the reader's own device can acknowledge for it. `204 No Content`;
 `404` if the reader isn't registered, or belongs to another device.
+
+---
+
+## Team cloud (R11.7)
+
+Each server-first group has one **team cloud**: an encrypted copy of its whole plan, kept with its group
+mailbox and belonging to the group rather than to any one account. The devices keep it up to date themselves
+([sync-protocol.md](sync-protocol.md#the-team-cloud-r117)), so nobody uploads or downloads it by hand. It is
+encrypted with a key from the group's secret, which the server never has, and the server makes the daily
+backups by copying the encrypted bytes as they are.
+
+Only a mailbox of kind `group` has a team cloud; these calls on any other kind get `409`. Access follows the
+caller's grant on the group mailbox:
+
+| Role | Read, list and download backups | Update | Restore a backup, move backups |
+|---|---|---|---|
+| `owner` (partners' accounts) | ✓ | ✓ | ✓ |
+| `writer` (the coordinator's account) | ✓ | ✓ | |
+| `reader` (viewers' device keys) | ✓ | | |
+
+A vendor's account has no grant on the group mailbox, so its devices get `403` (R11.7c), and only partners
+can restore (R11.7f). Every call can also answer `401`, `403` and `404` as for any [mailbox](#mailboxes) call.
+
+### `GET /v2/mailboxes/{mailbox}/cloud`: read (owner, writer, reader)
+
+`200 OK` with the encrypted team cloud as `application/octet-stream`, and the headers
+`Rockgel-Cloud-Version: <n>` and `Rockgel-Cloud-Epoch: <n>`. `404` with `{"error": "no team cloud yet"}` if
+nothing has been uploaded.
+
+### `PUT /v2/mailboxes/{mailbox}/cloud`: update (owner, writer)
+
+Body: the new encrypted team cloud, `application/octet-stream`, up to 32 MiB. Headers:
+
+- `Rockgel-Cloud-Base: <n>`: the version this copy was made from, `0` for the first upload;
+- `Rockgel-Cloud-Epoch: <n>`: the group epoch it is encrypted for, shown in the list of backups so a device
+  knows which group secret opens each one.
+
+| Status | Meaning |
+|---|---|
+| `200 OK` | `{"version": <n>, "sizeBytes": <n>}`. The version goes up by one with each update |
+| `400` | A missing or malformed header, or an empty body |
+| `409` | `Rockgel-Cloud-Base` isn't the current version: another device updated it first. Read the newer copy, merge, and try again (or the mailbox isn't a group mailbox) |
+| `413` | Over 32 MiB |
+| `507` | The server is full (see [Limits](#limits)) |
+
+The body streams into the database as it arrives. An interrupted or refused upload leaves the current version
+as it was.
+
+### Daily backups
+
+The server keeps a copy of the team cloud as it stood at the end of each day (UTC) on which it changed, and
+only the 3 newest (R11.7e, R11.9a). It makes the copy at the first update on a later day, or in its hourly
+clean-up, whichever comes first. A day with no update makes no backup, so the 3 kept are always different
+versions.
+
+### `GET /v2/mailboxes/{mailbox}/cloud/backups`: list (owner, writer, reader)
+
+`200 OK` with `{"backups": [{"id", "day", "version", "epoch", "sizeBytes"}, ...]}`, newest first. `day` is the
+date, e.g. `2027-04-16`, whose last copy the backup holds. The Backup & restore screen of every partner, the
+coordinator and every viewer lists these (R11.7f).
+
+### `GET /v2/mailboxes/{mailbox}/cloud/backups/{id}`: download (owner, writer, reader)
+
+`200 OK` with the encrypted copy and the same headers as a read. `404` if this team cloud has no such backup.
+
+### `POST /v2/mailboxes/{mailbox}/cloud/restore`: restore a backup (owner)
+
+The partner's device downloads the backup, opens it, and encrypts it again for the current epoch
+([sync-protocol.md](sync-protocol.md#restoring-a-backup)), then sends it here. Body and headers as for an
+update, plus `Rockgel-Restore-From: <backup id>`. The server checks that the backup exists and stores the body
+as the next version; the backups themselves are kept as they are.
+
+`200 OK` as for an update. `403` for a writer or reader. `404` for an unknown backup id. `409`, `413` and `507`
+as for an update.
+
+### `POST /v2/mailboxes/{mailbox}/cloud/move`: keep the backups when the group moves (owner of both)
+
+When the group secret is replaced, the group moves to a new group mailbox (R11.6f). Body:
+`{"from": "<old group mailbox id>"}`. Moves the old mailbox's team cloud backups to this one, so they outlive
+the old mailbox; the 3 newest are kept. The current team cloud isn't moved: the device uploads it again,
+encrypted for the new epoch. `204 No Content`; `403` unless the caller's account owns both; `404` if the old
+mailbox doesn't exist; `409` if either isn't a group mailbox.
 
 ---
 
@@ -569,8 +624,8 @@ from this repository has one too. It is for looking things up and deleting data;
 | Address | Shows |
 |---|---|
 | `/account` | Signing in; once signed in, the account: username, sign-up date, the approval setting, devices, and the sign-in history of the last 30 days |
-| `/account/teams` | Each team the account is in, from the server's own records only: members by username and role, how many viewers, the vendor accounts the team shares with, when the team's mailbox was last used, and the space it takes. Couples' names, the wedding date and the plan are encrypted, so they never appear (R12.8b) |
-| `/account/delete` | Deleting the account's backups; for a partner, deleting the team's data on the server; deleting the account ([Deleting](#deleting)) |
+| `/account/teams` | Each team the account is in, from the server's own records only: members by username and role, how many viewers, the vendor accounts the team shares with, when the team's mailbox was last used, the space it takes, and the days of its team cloud backups. Couples' names, the wedding date and the plan are encrypted, so they never appear (R12.8b) |
+| `/account/delete` | For a partner, deleting the team's data on the server, with its team cloud and backups; deleting the account ([Deleting](#deleting)) |
 | `/privacy`, `/terms` | The server's privacy policy and terms of use |
 | Every page | Links to the privacy policy, the terms of use, and the app on the App Store, Google Play and F-Droid |
 
@@ -600,10 +655,9 @@ The pages call these with the session cookie. They are part of the portal, not o
 | `GET /account/session/{approval}` | `202` while waiting; `201` with the cookie once approved; `410` if declined or expired |
 | `DELETE /account/session` | Signs the browser out |
 | `GET /account/api/account` | As `GET /v2/account`, with no device marked current |
-| `GET /account/api/teams` | `{"teams": [{"yourRole", "members": [{"username", "role"}], "viewers", "vendors", "lastUsed", "bytes"}], "vendorShares": [{"sharedBy", "lastUsed", "bytes"}]}` |
+| `GET /account/api/teams` | `{"teams": [{"yourRole", "members": [{"username", "role"}], "viewers", "vendors", "lastUsed", "bytes", "cloudBackups": ["2027-04-16", ...]}], "vendorShares": [{"sharedBy", "lastUsed", "bytes"}]}` |
 | `DELETE /account/api/devices/{id}` | Signs out a device |
-| `DELETE /account/api/backups` | Deletes the account's backups |
-| `DELETE /account/api/teams` | Deletes the team's data (partners only, else `403`) |
+| `DELETE /account/api/teams` | Deletes the team's data, with its team cloud and backups (partners only, else `403`) |
 | `DELETE /account/api/account` | Deletes the account |
 
 Each `DELETE` under `/account/api` takes `{"currentLoginKey"}` and answers `204`, `401` for a wrong password or
@@ -615,8 +669,7 @@ Each choice asks for the password again in the page, which sends the login key:
 
 | Choice | Who | What happens |
 |---|---|---|
-| Delete my backups | Anyone | `DELETE /v2/backups` |
-| Delete the team's data | A partner | Deletes every `group` and `vendor` mailbox the account owns, with their messages. Online sync stops for the whole team; every device keeps its plan ([sync-protocol.md](sync-protocol.md#when-a-teams-server-data-is-deleted)) |
+| Delete the team's data | A partner | Deletes every `group` and `vendor` mailbox the account owns, with their messages, and the team cloud with its backups (R12.7e). Online sync stops for the whole team; every device keeps its plan ([sync-protocol.md](sync-protocol.md#when-a-teams-server-data-is-deleted)) |
 | Delete my account | Anyone | `DELETE /v2/account`, at once |
 
 ### Security

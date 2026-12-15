@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Rockgel sync protocol, version 2
 
-How Rockgel devices share a wedding plan, through the server or directly over Wi-Fi (SRS R11.1–R11.6, R11.12,
+How Rockgel devices share a wedding plan, through the server or directly over Wi-Fi (SRS R11.1–R11.7, R11.12,
 R12, R13). The server calls are in [cloud-api.md](cloud-api.md). Both apps must follow this document exactly;
 anything they disagree on breaks sync between Android and iPhone.
 
@@ -103,10 +103,10 @@ The keyring ([cloud-api.md](cloud-api.md#the-keyring)) holds everything a new de
   "identity": { "signingPrivate": "<PKCS#8>", "agreementPrivate": "<PKCS#8>",
                 "signingPub": "<X.509>", "agreementPub": "<X.509>" },
   "inboxSecret": "<32 bytes>",
-  "backupKey": "<32 bytes>",
   "teams": [ {
     "group": { "...": "the group record" }, "server": "<address>", "role": "partner",
     "memberId": "<16 bytes>", "secret": "<G>", "epoch": 3,
+    "earlierSecrets": [ { "epoch": 2, "secret": "<G>", "roster": [ "<that epoch's roster entries>" ] } ],
     "vendorSecrets": { "<vendor member id>": "<V>" }
   } ]
 }
@@ -116,9 +116,14 @@ The keyring ([cloud-api.md](cloud-api.md#the-keyring)) holds everything a new de
   pair, made when the account is created. Their public halves are in the roster, and in the keyring too, so a
   new device can make its certificate and recognise its member in the roster without deriving them.
 - `inboxSecret`: sets the member's personal inbox ([Keys](#keys)).
-- `backupKey`: encrypts the account's cloud backups (R11.7h).
 - `teams`: one entry per team the account is in. The apps are in at most one team at a time; the list leaves
   room for more (S10). A vendor's entry holds its own `V`; a partner's or coordinator's holds every vendor's.
+- `earlierSecrets`: on a partner's account only, each earlier group secret with that epoch's roster, kept for
+  as long as a team cloud backup from that epoch is kept, so a partner can still restore it (R11.7g,
+  [Backups and earlier secrets](#backups-and-earlier-secrets)).
+
+There is no backup key: an account has no cloud backups of its own. Its team's plan is in the
+[team cloud](#the-team-cloud-r117), encrypted with the group's secret.
 
 A device that changes any of this (joining, a new epoch, a new vendor secret, leaving) writes the keyring back
 ([cloud-api.md](cloud-api.md#get-v2accountkeyring-and-put-v2accountkeyring)), merging with a newer version
@@ -153,13 +158,10 @@ the identity signing key, with no certificate.
    group mailbox. Its account's grants already let it use the group mailbox, the vendor mailboxes and the
    member's inbox.
 3. It registers a reader id on each, and syncs.
-4. The plan comes in a `snapshot` sent to the member's inbox by one device, chosen the same way on every
-   phone: the member's own other device with the lowest device id; if it has none, the lowest-id device of
-   the partner with the lowest member id who isn't this member; otherwise the coordinator's lowest-id device.
-   Only that device sends it, when it applies the `device-add`. Until then, if the account has a cloud backup
-   (R11.7), the device can restore the newest one and sync from there. A new device that has only the keyring
-   (no roster yet) accepts the first `snapshot` in its inbox that is signed by a device the snapshot's own
-   roster certifies, and checks everything after it against that roster.
+4. The plan comes from the team cloud (R12.4b, [Loading it](#loading-it)), so no other device has to be
+   online. A new device that has only the keyring (no roster yet) accepts the team cloud if it is signed by a
+   partner's or the coordinator's device that the cloud's own roster certifies, and checks everything after it
+   against that roster.
 
 A `device-add` is accepted only from the group mailbox, never over Wi-Fi: only there has the server checked
 that the device is signed into the account ([Signing out a device](#signing-out-a-device)).
@@ -321,7 +323,8 @@ The limits of R11.1b (at most two partners, one coordinator, one vendor account 
 |---|---|---|
 | `changes` | Group mailbox | A batch of item changes |
 | `roster` | Group mailbox | A roster change |
-| `snapshot` | Group mailbox or an inbox | The whole plan and roster, in parts if over 4 MiB |
+| `snapshot` | Over Wi-Fi only; a server-first group keeps the same payload in its [team cloud](#the-team-cloud-r117) | The whole plan and roster |
+| `restore` | Group mailbox | A partner restored a team cloud backup: the backup's day and the new cloud version (see Restoring a backup) |
 | `rekey` | Each remaining member's inbox | A new group secret and epoch (see Removing a member) |
 | `vendor-view` | A vendor mailbox | Everything that vendor may see (R11.3b, R11.3c) |
 | `vendor-rekey` | A vendor mailbox | A new vendor secret, sealed to the vendor's agreement key |
@@ -375,6 +378,8 @@ on the wedding day only, about every 15 minutes in the background (R11.4b):
    affected vendor a fresh `vendor-view`.
 7. On a partner's device, fetch the group mailbox's member list, and act on any account that is gone
    ([Leaving](#leaving)) or device that was signed out ([Signing out a device](#signing-out-a-device)).
+8. On a partner's or the coordinator's device that sent changes in step 1 or 5, update the team cloud
+   ([Keeping it up to date](#keeping-it-up-to-date)).
 
 Every phone reads every change from the same mailbox, so changes reach all partners, the coordinator and
 viewers even if they never sync at the same time (R11.4e). There is no push service (R11.4c).
@@ -388,13 +393,91 @@ date, start and end times, location) and the checklists linked to them that are 
 vendors and other checklists never go into it, so they never reach the vendor's phone (R11.6c). The vendor
 keeps the view with the largest stamp.
 
+## The team cloud (R11.7)
+
+Each **server-first** group has one team cloud on its group mailbox
+([cloud-api.md](cloud-api.md#team-cloud-r117)): the whole plan and roster, so a device can get the plan
+without waiting for another member to be online. Nobody uploads or downloads it by hand. A Wi-Fi-only group
+has none and never contacts a server (R11.7a). Vendors never get it: their accounts have no grant on the group
+mailbox, and they receive only their `vendor-view` (R11.3b).
+
+### Format
+
+```
+inner     = the snapshot payload: JSON { "type": "snapshot", "group": ..., "roster": [...], "items": [...], "tombstones": [...] }
+signed    = JSON { "from": <memberId>, "device": <deviceId>, "epoch": <n>,
+                   "payload": base64url(inner bytes),
+                   "sig": base64url(ECDSA(device signing key, "rockgel/cloud/v1" || epoch || inner bytes)) }
+cloudKey  = HKDF(G, "rockgel/group/cloud")
+body      = 0x01 || epoch || nonce || AES-GCM(cloudKey, nonce, signed bytes, aad = "rockgel/cloud/v1" || epoch)
+```
+
+`epoch` is 4 bytes, big-endian. `items` holds every item with its fields and stamp, as in an `upsert`, and
+`tombstones` the deletions still kept. The epoch is outside the encryption so a device can tell which group
+secret opens a copy; it is also sent to the server in `Rockgel-Cloud-Epoch`. A device drops a copy whose
+signer isn't a partner's or the coordinator's device in the roster of that epoch, or whose signature doesn't
+verify (R11.6e).
+
+### Keeping it up to date
+
+After a sync in which a partner's or the coordinator's device sent changes (A sync, step 8; R11.7b):
+
+1. It builds the copy from its own plan, which already holds every change it has fetched.
+2. It sends `PUT /v2/mailboxes/{group}/cloud` with `Rockgel-Cloud-Base` set to the version it last read or
+   wrote.
+3. On `409`, it reads the current copy, merges it into its plan item by item by stamp (as for changes), and
+   tries again with the new base.
+
+A device that couldn't update (offline, or closed first) keeps a flag and tries again at its next sync.
+Devices that only received changes don't update the cloud, because the device that sent them does. Viewers
+never update it; the server would refuse them.
+
+### Loading it
+
+A device reads the team cloud, merges it into its plan by stamp, and then syncs from the mailbox as usual
+(R11.7c):
+
+- when it joins ([Joining](#joining), step 11), instead of waiting for another member's history;
+- when it signs in to an account ([Signing in on a new device](#signing-in-on-a-new-device-r124b));
+- when it moves to a new group mailbox after a `rekey`;
+- when messages it never fetched have expired (R11.9b): the first message it fetches has a sequence number
+  more than one above the last it saw.
+
+### Backups and earlier secrets
+
+The server makes the daily backups and keeps the 3 newest ([cloud-api.md](cloud-api.md#daily-backups)). A
+backup stays encrypted for the epoch it was made in, so each partner's device keeps every earlier group
+secret, with that epoch's roster, in the keyring's `earlierSecrets` for as long as the list of backups has one
+from that epoch (R11.7g). It checks the list after each `rekey` and once a day while syncing, and drops secrets
+no backup needs.
+
+### Restoring a backup
+
+Only a partner can restore (R11.7f). The app says that restoring replaces the plan for the whole team, and asks
+the partner to confirm. Then the partner's device:
+
+1. Downloads the backup, opens it with the group secret of its epoch, and checks its signature against that
+   epoch's roster.
+2. Builds the restored plan with fresh stamps from its own clock: every item in the backup, and a tombstone
+   for every item in the current plan that the backup doesn't have. The fresh stamps make the restored plan win
+   under last-writer-wins on every device. The roster isn't restored: it stays as it is now.
+3. Encrypts it for the current epoch and sends it with `POST /v2/mailboxes/{group}/cloud/restore`.
+4. Sends a `restore` message on the group mailbox with the backup's day and the new cloud version, and each
+   vendor a fresh `vendor-view`.
+
+A device that receives `restore` from a partner loads that cloud version and replaces its plan with it. A
+`restore` signed by anyone else is dropped (R11.6e). Changes still in a device's outbox are sent as usual; any
+made before the restore lose to it under last-writer-wins. A backup that can't be opened is refused as in
+R10.3 and R10.4, and nothing changes.
+
 ## Creating a group
 
 A partner turns on sharing and chooses the sync method (R11.1e). For `server`, the app first shows the consent
 screen naming the server (R14.5, R11.11c), and the partner signs in or creates an account there (R12.1a).
 Their device makes `G` (epoch 1) and a roster with the partner as the only member. For `server` it also
 creates the group mailbox (`kind` `group`) and, if the account has none, its inbox, both owned by the
-account, and adds the team to the keyring. For `wifi` it contacts nothing.
+account, uploads the first team cloud (base `0`), and adds the team to the keyring. For `wifi` it contacts
+nothing.
 
 ## Joining
 
@@ -472,10 +555,11 @@ This section is joining a **server-first** group, in person or from afar: both g
    roster (partner, coordinator, viewer), or the new `V` with the couple's names, the wedding date, and the
    partners' and coordinator's ids, names and signing keys (vendor).
 10. The inviter sends a `roster` message adding the member. For a vendor, it sends a first `vendor-view`. For
-    anyone else, it sends a `snapshot` to the joiner's inbox so they don't have to wait for history.
+    anyone else, it then updates the team cloud, so the cloud's roster includes the joiner.
 11. The joiner collects the welcome with `GET /v2/invites/{T}/response` and stores it (for an account, in the
     keyring too), then confirms with `DELETE /v2/invites/{T}/response`, which deletes the invite. It registers
-    a reader id on its mailbox and syncs.
+    a reader id on its mailbox. A partner, coordinator or viewer then loads the plan from the team cloud
+    ([Loading it](#loading-it)). Every joiner then syncs.
 
 When the invite is used, declined, cancelled or expires, the inviting phone sends an `invite` message saying it
 is closed.
@@ -501,17 +585,20 @@ device](#signing-out-a-device)).
 4. To each remaining partner, coordinator and viewer's inbox, it sends a `rekey` message holding `G'`, the
    epoch, the new roster and the readers, sealed to that member's identity agreement key and signed by the
    remover.
-5. It sends a `snapshot` to the new group mailbox, and a `rekey-bundle` holding every one of those sealed
+5. It uploads the team cloud, encrypted for the new epoch, to the new group mailbox (base `0`), and moves the
+   old mailbox's team cloud backups there with `POST /v2/mailboxes/{new}/cloud/move` (R11.7d); the removed
+   member can't read the new copy. It then sends a `rekey-bundle` holding every one of those sealed
    `rekey` messages with its recipient's member id. Every member who moves to the new epoch keeps the bundle
    for 30 days, so a member who missed their `rekey` while away from the server can get it over Wi-Fi from
    any other member (R13.5c, [Passing on a new group secret](#passing-on-a-new-group-secret)).
-6. It deletes the old group mailbox. The removed member's devices then get `404` there (a viewer's device key,
+6. It deletes the old group mailbox, with its team cloud. The removed member's devices then get `404` there (a viewer's device key,
    left with no grant, may be forgotten and get `401`), and no new changes. Invites it had open end too.
    Everyone else keeps their own access.
 
 A device receiving `rekey` switches to the new mailbox, using the reader id it was given, writes the new
-secret to the keyring, and resends any changes it sent in the last 30 days with stamps after the snapshot's
-(harmless duplicates under last-writer-wins). The first device of each member to move also replaces the
+secret to the keyring (a partner's device moves the old one to `earlierSecrets` while a backup from that epoch
+is kept), loads the team cloud, and resends any changes it sent in the last 30 days with stamps after the
+cloud's (harmless duplicates under last-writer-wins). The first device of each member to move also replaces the
 member's inbox send key: it grants the key for the new epoch the `sender` role on the inbox, removes the old
 key's grant, and sends a `roster` change with the new key. The removed member then can't send to anyone's
 inbox.
@@ -587,7 +674,8 @@ deletes its own inbox. Keys left with no mailbox are then forgotten by the serve
 remains there. A phone that was offline and syncs later gets `401` or `404` and stops quietly. Anything a phone
 could not delete is removed by the server after 6 months without use (R11.9d).
 
-Cloud backup is separate and is not affected: backups continue as the user set them (R11.7).
+The team cloud and its backups go with the group mailbox (R11.4f, R11.7i). Every phone keeps its plan, and
+its local backups (R10) continue as the user set them.
 
 To share again after syncing has stopped, a partner turns sharing on again, which starts a new group; the
 others join it as before.
@@ -596,12 +684,14 @@ others join it as before.
 
 Turning online sync off stops all syncing on that phone, online and over Wi-Fi; the keys are kept so it can be
 turned back on. A partner who turns sharing off for the whole group removes every other member and deletes the
-group and vendor mailboxes (in a Wi-Fi-only group, there are none to delete).
+group and vendor mailboxes, with the team cloud and its backups (in a Wi-Fi-only group, there are none to
+delete).
 
 ## When a team's server data is deleted
 
 A partner can delete the team's data on the server from the web portal (R12.7e), and the team's mailboxes are
-deleted with the account of its last partner (R12.7c). A device that then gets `404` for the group mailbox,
+deleted with the account of its last partner (R12.7c). Either way the team cloud and its backups go with the
+group mailbox (R11.7i). A device that then gets `404` for the group mailbox,
 and finds no `rekey` in its inbox, treats it as the end of online sync, as in [When syncing
 stops](#when-syncing-stops): it keeps the plan, stops syncing online and over Wi-Fi, and says that the team's
 data was deleted from the server. A partner can start a new team from the plan.
