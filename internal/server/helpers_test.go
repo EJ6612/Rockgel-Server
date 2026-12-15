@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -107,7 +108,7 @@ func startEnv(t *testing.T, requestsPerMinute int, cfg Config) *testEnv {
 	t.Helper()
 	p := testPool(t)
 	if _, err := p.Exec(context.Background(),
-		"TRUNCATE invites, messages, mailbox_readers, mailbox_grants, mailboxes, backups, access_keys, "+
+		"TRUNCATE invites, messages, mailbox_readers, mailbox_grants, team_cloud_backups, team_clouds, mailboxes, access_keys, "+
 			"sign_ins, approvals, portal_sessions, accounts, server_settings; "+
 			"SELECT lo_unlink(oid) FROM pg_largeobject_metadata"); err != nil {
 		t.Fatal(err)
@@ -132,6 +133,11 @@ func (e *testEnv) restart(requestsPerMinute int, cfg Config) {
 	ts := httptest.NewServer(s.Handler())
 	e.t.Cleanup(ts.Close)
 	e.url = ts.URL
+}
+
+// newUUIDForTest is a well-formed backup id that names no backup.
+func newUUIDForTest() string {
+	return "00000000-0000-4000-8000-" + fmt.Sprintf("%012x", randomBytes(6))
 }
 
 func newKey() string           { return encode(randomBytes(32)) }
@@ -187,8 +193,49 @@ func (e *testEnv) do(method, path, key string, body any, headers ...string) resp
 	return resp{res.StatusCode, data, res.Header}
 }
 
-func (e *testEnv) upload(key string, data []byte) resp {
-	return e.do("POST", "/v2/backups", key, data, "Rockgel-Backup-Format", "1")
+// putCloud updates mailbox's team cloud from version base, encrypted for epoch 1.
+func (e *testEnv) putCloud(key, mailbox string, base int, data []byte) resp {
+	return e.do("PUT", "/v2/mailboxes/"+mailbox+"/cloud", key, data,
+		"Rockgel-Cloud-Base", strconv.Itoa(base), "Rockgel-Cloud-Epoch", "1")
+}
+
+// getCloud reads mailbox's team cloud.
+func (e *testEnv) getCloud(key, mailbox string) resp {
+	return e.do("GET", "/v2/mailboxes/"+mailbox+"/cloud", key, nil)
+}
+
+// cloudBackupDays lists the days of mailbox's team cloud backups, newest first.
+func (e *testEnv) cloudBackupDays(key, mailbox string) []string {
+	e.t.Helper()
+	r := e.do("GET", "/v2/mailboxes/"+mailbox+"/cloud/backups", key, nil)
+	expect(e.t, 200, r)
+	days := []string{}
+	for _, b := range r.json(e.t)["backups"].([]any) {
+		days = append(days, b.(map[string]any)["day"].(string))
+	}
+	return days
+}
+
+// testTeam is a server-first team as the devices set it up (docs/sync-protocol.md): a partner's account
+// owning the group mailbox, the coordinator's account writing to it, a viewer's device key reading it, and a
+// vendor's account reading its own vendor mailbox.
+type testTeam struct {
+	partner, coordinator, vendor *testAccount
+	viewer                       string // the viewer's device key
+	group, vendorBox             string
+}
+
+func (e *testEnv) newTeam() *testTeam {
+	e.t.Helper()
+	tm := &testTeam{partner: e.newAccount("JaneDoe88"), coordinator: e.newAccount("Coord"), vendor: e.newAccount("PhotoCo"),
+		viewer: newKey(), group: newID(), vendorBox: newID()}
+	p := tm.partner.key
+	expect(e.t, 201, e.mailbox(p, tm.group, "group"))
+	expect(e.t, 204, e.grantAccount(p, tm.group, tm.coordinator, "writer"))
+	expect(e.t, 204, e.grantKey(p, tm.group, tm.viewer, "reader"))
+	expect(e.t, 201, e.mailbox(p, tm.vendorBox, "vendor"))
+	expect(e.t, 204, e.grantAccount(p, tm.vendorBox, tm.vendor, "reader"))
+	return tm
 }
 func (e *testEnv) send(key, mailbox string, data []byte) resp {
 	return e.do("POST", "/v2/mailboxes/"+mailbox+"/messages", key, data)

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,35 +16,45 @@ import (
 
 // One test per row of SRS Table 4.7 (except plain HTTP, which Caddy refuses; see deploy/Caddyfile).
 
-func TestListBackupsWithNoKey(t *testing.T) {
+func TestReadCloudWithNoKey(t *testing.T) {
 	e := newEnv(t, 0)
-	expect(t, 401, e.do("GET", "/v2/backups", "", nil))
+	tm := e.newTeam()
+	expect(t, 200, e.putCloud(tm.partner.key, tm.group, 0, []byte{1}))
+	expect(t, 401, e.getCloud("", tm.group))
 }
 
-func TestListBackupsWithWrongKey(t *testing.T) {
+func TestReadCloudWithWrongKey(t *testing.T) {
 	e := newEnv(t, 0)
-	a := e.newAccount("JaneDoe88")
-	expect(t, 201, e.upload(a.key, []byte{1}))
-	expect(t, 401, e.do("GET", "/v2/backups", newKey(), nil))
+	tm := e.newTeam()
+	expect(t, 200, e.putCloud(tm.partner.key, tm.group, 0, []byte{1}))
+	expect(t, 401, e.getCloud(newKey(), tm.group))
 }
 
-func TestUpload33MiB(t *testing.T) {
+func TestUpdateCloudWith33MiB(t *testing.T) {
 	e := newEnv(t, 0)
-	a := e.newAccount("JaneDoe88")
-	expect(t, 413, e.upload(a.key, make([]byte, 33<<20)))
-	if e.count("pg_largeobject_metadata") != 0 {
-		t.Fatal("a refused upload left data behind")
+	tm := e.newTeam()
+	expect(t, 413, e.putCloud(tm.partner.key, tm.group, 0, make([]byte, 33<<20)))
+	if e.count("team_clouds") != 0 || e.count("pg_largeobject_metadata") != 0 {
+		t.Fatal("a refused update left data behind")
 	}
 }
 
-func TestBackupAtTheLimitRoundTrips(t *testing.T) {
+// A copy at the limit comes back exactly, to every member who may read it.
+func TestCloudAtTheLimitRoundTrips(t *testing.T) {
 	e := newEnv(t, 0)
-	a := e.newAccount("JaneDoe88")
-	data := randomBytes(MaxBackupBytes)
-	id := e.upload(a.key, data).json(t)["id"].(string)
-	dl := e.do("GET", "/v2/backups/"+id, a.key, nil)
-	if !bytes.Equal(dl.body, data) {
-		t.Fatal("a 32 MiB backup came back different")
+	tm := e.newTeam()
+	data := randomBytes(MaxCloudBytes)
+	saved := e.putCloud(tm.coordinator.key, tm.group, 0, data)
+	expect(t, 200, saved)
+	if got := saved.json(t); got["version"] != float64(1) || got["sizeBytes"] != float64(MaxCloudBytes) {
+		t.Fatalf("saved %v", got)
+	}
+	for _, key := range []string{tm.partner.key, tm.coordinator.key, tm.viewer} {
+		r := e.getCloud(key, tm.group)
+		expect(t, 200, r)
+		if !bytes.Equal(r.body, data) || r.header.Get("Rockgel-Cloud-Version") != "1" || r.header.Get("Rockgel-Cloud-Epoch") != "1" {
+			t.Fatal("a 32 MiB team cloud came back different")
+		}
 	}
 }
 
@@ -51,64 +62,186 @@ func TestRateLimit61st(t *testing.T) {
 	if RequestsPerMinute != 60 {
 		t.Fatalf("limit is %d, want 60", RequestsPerMinute)
 	}
-	e := newEnv(t, RequestsPerMinute)
-	a := e.newAccount("JaneDoe88")
-	other, _ := e.signIn(a)
+	e := newEnv(t, 0)
+	tm := e.newTeam()
+	other, _ := e.signIn(tm.partner)
+	e.restart(RequestsPerMinute, generous(Config{MaxBackupTransfers: 4}))
 	for i := 0; i < 60; i++ {
-		expect(t, 200, e.do("GET", "/v2/backups", a.key, nil))
+		expect(t, 404, e.getCloud(tm.partner.key, tm.group)) // no team cloud yet
 	}
-	expect(t, 429, e.do("GET", "/v2/backups", a.key, nil))
+	expect(t, 429, e.getCloud(tm.partner.key, tm.group))
 	// Another device is not affected, and the next minute starts afresh.
-	expect(t, 200, e.do("GET", "/v2/backups", other, nil))
+	expect(t, 404, e.getCloud(other, tm.group))
 	e.clock.Advance(time.Minute)
-	expect(t, 200, e.do("GET", "/v2/backups", a.key, nil))
+	expect(t, 404, e.getCloud(tm.partner.key, tm.group))
 }
 
-func TestFourUploadsKeepThreeNewest(t *testing.T) {
+// Changes on 4 of 5 days, by the partner and the coordinator: the server keeps how the cloud stood at the end
+// of each day that changed, and only the 3 newest (R11.7e, R11.9a). The current copy and its backup share
+// their data.
+func TestCloudBackupsAfterChangesOnFourDays(t *testing.T) {
 	e := newEnv(t, 0)
-	a := e.newAccount("JaneDoe88")
-	tablet, _ := e.signIn(a)
-	var ids []string
-	for n := 1; n <= BackupsKept+1; n++ {
-		e.clock.Advance(24 * time.Hour)
-		key := a.key
-		if n%2 == 0 {
-			key = tablet // backups belong to the account, whichever device makes them
+	tm := e.newTeam()
+	version := 0
+	update := func(key string, b byte) {
+		t.Helper()
+		expect(t, 200, e.putCloud(key, tm.group, version, []byte{b}))
+		version++
+	}
+	day := func() string { return e.clock.Now().UTC().Format(time.DateOnly) }
+	var changed []string
+	for d := 1; d <= 5; d++ {
+		if d != 3 {
+			changed = append(changed, day())
+			update(tm.partner.key, byte(10*d))
+			update(tm.coordinator.key, byte(10*d+1)) // the day's last copy is the one kept
 		}
-		ids = append(ids, e.upload(key, []byte{byte(n)}).json(t)["id"].(string))
+		e.clock.Advance(24 * time.Hour)
 	}
-	var listed, devices []string
-	for _, b := range e.do("GET", "/v2/backups", a.key, nil).json(t)["backups"].([]any) {
-		listed = append(listed, b.(map[string]any)["id"].(string))
-		devices = append(devices, b.(map[string]any)["device"].(string))
+	// Day 5's copy is still current: it becomes a backup at the next update or clean-up.
+	if got, want := e.cloudBackupDays(tm.viewer, tm.group), []string{changed[2], changed[1], changed[0]}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("backups %v, want %v", got, want)
 	}
-	if want := []string{ids[3], ids[2], ids[1]}; !reflect.DeepEqual(listed, want) {
-		t.Fatalf("listed %v, want %v", listed, want)
+	if _, err := Cleanup(t.Context(), e.pool, e.clock.Now()); err != nil {
+		t.Fatal(err)
 	}
-	if want := []string{"Tablet", "Pixel 8", "Tablet"}; !reflect.DeepEqual(devices, want) {
-		t.Fatalf("devices %v, want %v", devices, want)
+	got := e.cloudBackupDays(tm.partner.key, tm.group)
+	if want := []string{changed[3], changed[2], changed[1]}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("after the clean-up, backups %v, want the 3 newest %v", got, want)
 	}
-	if n := e.count("pg_largeobject_metadata"); n != BackupsKept {
-		t.Fatalf("%d stored backups, want %d: the oldest's data must go with its row", n, BackupsKept)
+	if n := e.count("pg_largeobject_metadata"); n != CloudBackupsKept {
+		t.Fatalf("%d stored copies, want %d: the newest backup shares the current copy's data, and the oldest's goes", n, CloudBackupsKept)
+	}
+	list := e.do("GET", "/v2/mailboxes/"+tm.group+"/cloud/backups", tm.coordinator.key, nil).json(t)["backups"].([]any)
+	newest := list[0].(map[string]any)
+	if newest["version"] != float64(8) || newest["epoch"] != float64(1) || newest["sizeBytes"] != float64(1) {
+		t.Fatalf("newest backup %v", newest)
+	}
+	dl := e.do("GET", "/v2/mailboxes/"+tm.group+"/cloud/backups/"+newest["id"].(string), tm.viewer, nil)
+	expect(t, 200, dl)
+	if !bytes.Equal(dl.body, []byte{51}) || dl.header.Get("Rockgel-Cloud-Version") != "8" {
+		t.Fatalf("downloaded %v, version %s", dl.body, dl.header.Get("Rockgel-Cloud-Version"))
+	}
+	expect(t, 404, e.do("GET", "/v2/mailboxes/"+tm.group+"/cloud/backups/"+newUUIDForTest(), tm.viewer, nil))
+	expect(t, 404, e.do("GET", "/v2/mailboxes/"+tm.group+"/cloud/backups/not-an-id", tm.viewer, nil))
+}
+
+func TestUpdateCloudFromOlderCopy(t *testing.T) {
+	e := newEnv(t, 0)
+	tm := e.newTeam()
+	expect(t, 200, e.putCloud(tm.partner.key, tm.group, 0, []byte{1}))
+	expect(t, 409, e.putCloud(tm.partner.key, tm.group, 0, []byte{2}))     // made before the first copy
+	expect(t, 200, e.putCloud(tm.coordinator.key, tm.group, 1, []byte{3})) // made from the newest
+	expect(t, 409, e.putCloud(tm.partner.key, tm.group, 1, []byte{4}))     // the coordinator's came first
+	if r := e.getCloud(tm.viewer, tm.group); !bytes.Equal(r.body, []byte{3}) || r.header.Get("Rockgel-Cloud-Version") != "2" {
+		t.Fatalf("got %v, version %s", r.body, r.header.Get("Rockgel-Cloud-Version"))
+	}
+	if e.count("pg_largeobject_metadata") != 1 {
+		t.Fatal("refused or replaced copies left data behind")
+	}
+	// Bad headers, an empty body, and a viewer, who only reads.
+	expect(t, 400, e.do("PUT", "/v2/mailboxes/"+tm.group+"/cloud", tm.partner.key, []byte{5}, "Rockgel-Cloud-Epoch", "1"))
+	expect(t, 400, e.do("PUT", "/v2/mailboxes/"+tm.group+"/cloud", tm.partner.key, []byte{5}, "Rockgel-Cloud-Base", "2"))
+	expect(t, 400, e.do("PUT", "/v2/mailboxes/"+tm.group+"/cloud", tm.partner.key, []byte{5},
+		"Rockgel-Cloud-Base", "2", "Rockgel-Cloud-Epoch", "4294967296"))
+	expect(t, 400, e.putCloud(tm.partner.key, tm.group, 2, []byte{}))
+	expect(t, 403, e.putCloud(tm.viewer, tm.group, 2, []byte{5}))
+}
+
+func TestReadCloudWithVendorKey(t *testing.T) {
+	e := newEnv(t, 0)
+	tm := e.newTeam()
+	expect(t, 200, e.putCloud(tm.partner.key, tm.group, 0, []byte{1}))
+	expect(t, 403, e.getCloud(tm.vendor.key, tm.group))
+	expect(t, 403, e.do("GET", "/v2/mailboxes/"+tm.group+"/cloud/backups", tm.vendor.key, nil))
+	expect(t, 403, e.putCloud(tm.vendor.key, tm.group, 1, []byte{2}))
+	// Only a group mailbox has a team cloud.
+	expect(t, 409, e.getCloud(tm.vendor.key, tm.vendorBox))
+	expect(t, 409, e.putCloud(tm.partner.key, tm.vendorBox, 0, []byte{1}))
+}
+
+// Only a partner restores (R11.7f). The restored copy, encrypted again on the device, becomes the next
+// version; the backups stay as they are.
+func TestRestoreWithViewerOrCoordinatorKey(t *testing.T) {
+	e := newEnv(t, 0)
+	tm := e.newTeam()
+	expect(t, 200, e.putCloud(tm.partner.key, tm.group, 0, []byte{1}))
+	e.clock.Advance(24 * time.Hour)
+	expect(t, 200, e.putCloud(tm.partner.key, tm.group, 1, []byte{2}))
+	list := e.do("GET", "/v2/mailboxes/"+tm.group+"/cloud/backups", tm.viewer, nil).json(t)["backups"].([]any)
+	if len(list) != 1 {
+		t.Fatalf("backups %v", list)
+	}
+	id := list[0].(map[string]any)["id"].(string)
+	restore := func(key, from string, base int) resp {
+		return e.do("POST", "/v2/mailboxes/"+tm.group+"/cloud/restore", key, []byte{9},
+			"Rockgel-Cloud-Base", strconv.Itoa(base), "Rockgel-Cloud-Epoch", "1", "Rockgel-Restore-From", from)
+	}
+	expect(t, 403, restore(tm.viewer, id, 2))
+	expect(t, 403, restore(tm.coordinator.key, id, 2))
+	expect(t, 403, restore(tm.vendor.key, id, 2))
+	expect(t, 404, restore(tm.partner.key, newUUIDForTest(), 2))
+	expect(t, 409, restore(tm.partner.key, id, 1))
+	r := restore(tm.partner.key, id, 2)
+	expect(t, 200, r)
+	if r.json(t)["version"] != float64(3) {
+		t.Fatalf("restored %s", r.body)
+	}
+	if got := e.getCloud(tm.coordinator.key, tm.group); !bytes.Equal(got.body, []byte{9}) {
+		t.Fatalf("after the restore, the cloud holds %v", got.body)
+	}
+	if n := len(e.cloudBackupDays(tm.viewer, tm.group)); n != 1 {
+		t.Fatalf("%d backups after the restore, want 1", n)
 	}
 }
 
-func TestDownloadThenDeleteAll(t *testing.T) {
+// Removing the viewer moves the group to a new group mailbox (R11.6f). The backups move with it; the old
+// mailbox, with its copy, is deleted, and the removed viewer's key is forgotten.
+func TestReadCloudWithRemovedViewerKey(t *testing.T) {
 	e := newEnv(t, 0)
-	a := e.newAccount("JaneDoe88")
-	data := randomBytes(1000)
-	id := e.upload(a.key, data).json(t)["id"].(string)
-	dl := e.do("GET", "/v2/backups/"+id, a.key, nil)
-	expect(t, 200, dl)
-	if !bytes.Equal(dl.body, data) || dl.header.Get("Rockgel-Backup-Format") != "1" {
-		t.Fatal("download differs")
+	tm := e.newTeam()
+	expect(t, 200, e.putCloud(tm.partner.key, tm.group, 0, []byte{1}))
+	e.clock.Advance(24 * time.Hour)
+	expect(t, 200, e.putCloud(tm.partner.key, tm.group, 1, []byte{2}))
+	e.clock.Advance(24 * time.Hour) // day 2's copy is now finished too, and is backed up by the move
+
+	group2 := newID()
+	move := func(key, to, from string) resp {
+		return e.do("POST", "/v2/mailboxes/"+to+"/cloud/move", key, `{"from":"`+from+`"}`)
 	}
-	expect(t, 204, e.do("DELETE", "/v2/backups", a.key, nil))
-	if got := string(e.do("GET", "/v2/backups", a.key, nil).body); got != "{\"backups\":[]}\n" {
-		t.Fatalf("list after delete: %s", got)
+	expect(t, 201, e.mailbox(tm.partner.key, group2, "group"))
+	expect(t, 204, e.grantAccount(tm.partner.key, group2, tm.coordinator, "writer"))
+	expect(t, 403, move(tm.coordinator.key, group2, tm.group)) // a writer, not an owner of both
+	expect(t, 404, move(tm.partner.key, group2, newID()))
+	expect(t, 409, move(tm.partner.key, group2, tm.vendorBox))
+	expect(t, 400, move(tm.partner.key, group2, group2))
+	expect(t, 400, move(tm.partner.key, group2, "short"))
+	expect(t, 200, e.do("PUT", "/v2/mailboxes/"+group2+"/cloud", tm.partner.key, []byte{3},
+		"Rockgel-Cloud-Base", "0", "Rockgel-Cloud-Epoch", "2"))
+	expect(t, 204, move(tm.partner.key, group2, tm.group))
+	expect(t, 204, e.do("DELETE", "/v2/mailboxes/"+tm.group, tm.partner.key, nil))
+
+	expect(t, 401, e.getCloud(tm.viewer, group2))
+	expect(t, 401, e.getCloud(tm.viewer, tm.group))
+	if got := e.cloudBackupDays(tm.coordinator.key, group2); len(got) != 2 {
+		t.Fatalf("moved backups %v, want 2", got)
 	}
-	if e.count("backups") != 0 || e.count("pg_largeobject_metadata") != 0 {
-		t.Fatal("backup data remains")
+	list := e.do("GET", "/v2/mailboxes/"+group2+"/cloud/backups", tm.partner.key, nil).json(t)["backups"].([]any)
+	newest := list[0].(map[string]any)
+	dl := e.do("GET", "/v2/mailboxes/"+group2+"/cloud/backups/"+newest["id"].(string), tm.partner.key, nil)
+	if !bytes.Equal(dl.body, []byte{2}) || newest["epoch"] != float64(1) {
+		t.Fatalf("the moved backup holds %v, epoch %v", dl.body, newest["epoch"])
+	}
+	if r := e.getCloud(tm.coordinator.key, group2); !bytes.Equal(r.body, []byte{3}) || r.header.Get("Rockgel-Cloud-Epoch") != "2" {
+		t.Fatal("the new mailbox's copy changed")
+	}
+	if n := e.count("pg_largeobject_metadata"); n != 3 {
+		t.Fatalf("%d stored copies, want 3 (two backups and the new copy)", n)
+	}
+	// Deleting the group mailbox deletes its team cloud and backups (R11.7i).
+	expect(t, 204, e.do("DELETE", "/v2/mailboxes/"+group2, tm.partner.key, nil))
+	if e.count("team_clouds") != 0 || e.count("team_cloud_backups") != 0 || e.count("pg_largeobject_metadata") != 0 {
+		t.Fatal("team cloud data outlived its mailbox")
 	}
 }
 
@@ -290,7 +423,7 @@ func TestSignInWithApproval(t *testing.T) {
 	}
 	wait := "/v2/sessions/" + pending["approval"].(string)
 	expect(t, 202, e.do("GET", wait, "", nil))
-	expect(t, 401, e.do("GET", "/v2/backups", tablet, nil)) // not signed in yet
+	expect(t, 401, e.do("GET", "/v2/account", tablet, nil)) // not signed in yet
 
 	list := e.do("GET", "/v2/account/approvals", a.key, nil).json(t)["approvals"].([]any)
 	if len(list) != 1 || list[0].(map[string]any)["code"] != code || list[0].(map[string]any)["name"] != "Tablet" {
@@ -303,7 +436,7 @@ func TestSignInWithApproval(t *testing.T) {
 	if done.json(t)["wrappedByPassword"] == nil {
 		t.Fatal("no wrapped account key")
 	}
-	expect(t, 200, e.do("GET", "/v2/backups", tablet, nil))
+	expect(t, 200, e.do("GET", "/v2/account", tablet, nil))
 	expect(t, 410, e.do("GET", wait, "", nil)) // used
 
 	// Declined, and expired.
@@ -365,7 +498,7 @@ func TestViewerKeyCantBeGroupOwner(t *testing.T) {
 	expect(t, 409, e.mailbox(partner.key, newID(), "inbox")) // one inbox per account
 	// A viewer's device key can't make a group or vendor mailbox, or use account calls.
 	expect(t, 403, e.mailbox(viewer, newID(), "group"))
-	expect(t, 403, e.do("GET", "/v2/backups", viewer, nil))
+	expect(t, 403, e.do("GET", "/v2/account", viewer, nil))
 	expect(t, 403, e.do("POST", "/v2/invites", viewer, `{"token":"`+newID()+`"}`))
 }
 
@@ -507,7 +640,7 @@ func TestDeletingAnAccount(t *testing.T) {
 	e.grantAccount(jane.key, vendorBox, vendor, "reader")
 	e.mailbox(sam.key, inbox, "inbox")
 	e.mailbox(sam.key, solo, "group") // owned by Sam alone
-	e.upload(sam.key, []byte{1})
+	e.putCloud(sam.key, solo, 0, []byte{1})
 	e.do("POST", "/v2/invites", sam.key, `{"token":"`+newID()+`"}`)
 	e.do("PUT", "/v2/account/settings", sam.key, `{"requireApproval":true}`)
 	e.do("POST", "/v2/sessions", "", signInBody(sam.username, sam.loginKey, newKey()))
@@ -516,7 +649,7 @@ func TestDeletingAnAccount(t *testing.T) {
 	expect(t, 204, e.do("DELETE", "/v2/account", sam.key, `{"currentLoginKey":"`+sam.loginKey+`"}`))
 	var n int
 	if err := e.pool.QueryRow(t.Context(), `
-		SELECT (SELECT count(*) FROM accounts WHERE username = 'SamR') + (SELECT count(*) FROM backups)
+		SELECT (SELECT count(*) FROM accounts WHERE username = 'SamR') + (SELECT count(*) FROM team_clouds)
 		     + (SELECT count(*) FROM invites) + (SELECT count(*) FROM approvals)
 		     + (SELECT count(*) FROM access_keys WHERE account_id IS NULL)
 		     + (SELECT count(*) FROM pg_largeobject_metadata)`).Scan(&n); err != nil {
@@ -707,10 +840,10 @@ func TestInfo(t *testing.T) {
 
 func TestCleanup(t *testing.T) {
 	e := newEnv(t, 0)
-	owner := e.newAccount("BackupOwner")
-	e.upload(owner.key, []byte{1})
+	e.newAccount("IdleOwner")
 	partner, box := e.newAccount("JaneDoe88"), newID()
 	e.mailbox(partner.key, box, "group")
+	e.putCloud(partner.key, box, 0, []byte{1})
 	e.send(partner.key, box, []byte{1})
 	e.do("POST", "/v2/invites", partner.key, `{"token":"`+newID()+`"}`)
 	e.do("PUT", "/v2/account/settings", partner.key, `{"requireApproval":true}`)
@@ -722,7 +855,7 @@ func TestCleanup(t *testing.T) {
 		}
 		return rep
 	}
-	if rep := run(9 * time.Minute); rep != (CleanupReport{}) {
+	if rep := run(9 * time.Minute); rep != (CleanupReport{}) || e.count("team_cloud_backups") != 0 {
 		t.Fatalf("removed too early: %v", rep)
 	}
 	run(11 * time.Minute)
@@ -734,7 +867,7 @@ func TestCleanup(t *testing.T) {
 		t.Fatal("after 73 hours")
 	}
 	run(31 * 24 * time.Hour)
-	if e.count("messages") != 0 || e.count("sign_ins") != 0 || e.count("backups") != 1 || e.count("mailboxes") != 1 {
+	if e.count("messages") != 0 || e.count("sign_ins") != 0 || e.count("team_cloud_backups") != 1 || e.count("mailboxes") != 1 {
 		t.Fatal("after 31 days")
 	}
 	run(5 * 31 * 24 * time.Hour)
@@ -742,15 +875,16 @@ func TestCleanup(t *testing.T) {
 		t.Fatal("removed before 6 months unused")
 	}
 	run(7 * 31 * 24 * time.Hour)
-	if e.count("access_keys") != 0 || e.count("mailboxes") != 0 || e.count("accounts") != 2 || e.count("backups") != 1 {
-		t.Fatal("after 7 months: devices and mailboxes go, accounts and backups stay")
+	if e.count("access_keys") != 0 || e.count("mailboxes") != 0 || e.count("accounts") != 2 ||
+		e.count("team_clouds") != 0 || e.count("team_cloud_backups") != 0 || e.count("pg_largeobject_metadata") != 0 {
+		t.Fatal("after 7 months: devices and mailboxes go, with the team cloud and its backups; accounts stay")
 	}
 	run(11 * 31 * 24 * time.Hour)
 	if e.count("accounts") != 2 {
 		t.Fatal("an account went before 12 months unused")
 	}
 	run(13 * 31 * 24 * time.Hour)
-	if e.count("accounts") != 0 || e.count("backups") != 0 || e.count("pg_largeobject_metadata") != 0 {
+	if e.count("accounts") != 0 {
 		t.Fatal("after 13 months")
 	}
 }
@@ -761,7 +895,7 @@ func TestNothingIdentifyingInSchema(t *testing.T) {
 	e := newEnv(t, 0)
 	allowed := map[string]bool{
 		"accounts.username": true, "accounts.username_lower": true, "access_keys.device_name": true,
-		"backups.device_name": true, "sign_ins.ip": true, "approvals.ip": true, "approvals.device_name": true,
+		"sign_ins.ip": true, "approvals.ip": true, "approvals.device_name": true,
 		"accounts.wrapped_password": true, // the account key, encrypted with a key from the password
 	}
 	rows, err := e.pool.Query(t.Context(),

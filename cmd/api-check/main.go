@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -204,46 +205,47 @@ func main() {
 	v, _ := newAccount("vendor")
 	made = append(made, v)
 
-	// Backups.
-	check("List backups with no access key", "401", code(do("GET", "/v2/backups", "", nil)))
-	check("List backups with a wrong access key", "401", code(do("GET", "/v2/backups", key(), nil)))
-	upload := func(data []byte) answer {
-		return do("POST", "/v2/backups", a.device, data, "Rockgel-Backup-Format", "1")
-	}
-	check("Upload a 33 MiB file", "413", code(upload(make([]byte, 33<<20))))
+	// A team, as the devices would set it up (docs/sync-protocol.md), with its team cloud (R11.7).
+	c, _ := newAccount("coord")
+	made = append(made, c)
 	small := rnd(1000)
-	var ids []string
-	for i := 0; i < 4; i++ {
-		id, _ := upload(small).json()["id"].(string)
-		ids = append(ids, id)
-	}
-	l := do("GET", "/v2/backups", a.device, nil)
-	kept := strings.Count(string(l.body), `"id"`)
-	note := ""
-	if kept != 3 || strings.Contains(string(l.body), ids[0]) {
-		note = fmt.Sprintf("(%d listed; want the 3 newest)", kept)
-	}
-	check("List backups with the right key after 4 uploads", "200", code(l), note)
-	dl := do("GET", "/v2/backups/"+ids[3], a.device, nil)
-	note = ""
-	if !bytes.Equal(dl.body, small) {
-		note = "(file differs)"
-	}
-	check("Download a backup", "200", code(dl), note)
-	check("Then delete all", "204", code(do("DELETE", "/v2/backups", a.device, nil)))
-	l = do("GET", "/v2/backups", a.device, nil)
-	note = ""
-	if !strings.Contains(string(l.body), `"backups":[]`) {
-		note = "(not empty)"
-	}
-	check("A following list returns no backups", "200", code(l), note)
-
-	// A team, as the devices would set it up (docs/sync-protocol.md).
 	viewer, group, vendorBox := key(), key(), key()
 	do("PUT", "/v2/mailboxes/"+group, a.device, `{"kind":"group"}`)
+	do("PUT", "/v2/mailboxes/"+group+"/grants/accounts/"+c.id, a.device, `{"role":"writer"}`)
 	do("PUT", "/v2/mailboxes/"+group+"/grants/keys/"+hash(viewer), a.device, `{"role":"reader"}`)
 	do("PUT", "/v2/mailboxes/"+vendorBox, a.device, `{"kind":"vendor"}`)
 	do("PUT", "/v2/mailboxes/"+vendorBox+"/grants/accounts/"+v.id, a.device, `{"role":"reader"}`)
+	cloud := "/v2/mailboxes/" + group + "/cloud"
+	putCloud := func(device string, base int, data []byte) answer {
+		return do("PUT", cloud, device, data, "Rockgel-Cloud-Base", strconv.Itoa(base), "Rockgel-Cloud-Epoch", "1")
+	}
+	first := putCloud(a.device, 0, small)
+	note := map[bool]string{true: "", false: "(the first update failed: " + code(first) + ")"}[first.status == 200]
+	check("Read a team cloud with no access key", "401", code(do("GET", cloud, "", nil)))
+	check("Read a team cloud with a wrong access key", "401", code(do("GET", cloud, key(), nil)))
+	check("Update a team cloud with 33 MiB", "413", code(putCloud(a.device, 1, make([]byte, 33<<20))))
+	check("Update a team cloud from an older copy", "409", code(putCloud(c.device, 0, rnd(100))), note)
+	rd := do("GET", cloud, viewer, nil)
+	if note == "" && !bytes.Equal(rd.body, small) {
+		note = "(the copy differs)"
+	}
+	check("Read a team cloud with the right key (a viewer's)", "200", code(rd), note)
+	check("Read a team cloud with a vendor's key", "403", code(do("GET", cloud, v.device, nil)))
+	restore := func(device string) answer {
+		return do("POST", cloud+"/restore", device, small, "Rockgel-Cloud-Base", "1", "Rockgel-Cloud-Epoch", "1",
+			"Rockgel-Restore-From", "00000000-0000-4000-8000-000000000000")
+	}
+	check("Restore a team cloud backup with a viewer's or the Day-of Coordinator's key", "403 403",
+		code(restore(viewer))+" "+code(restore(c.device)))
+	l := do("GET", cloud+"/backups", a.device, nil)
+	note = ""
+	if !strings.Contains(string(l.body), `"backups":[`) {
+		note = "(no list of backups)"
+	}
+	check("List a team cloud's backups", "200", code(l), note)
+	fmt.Println("        (The 3 newest backups after changes on 4 days needs the server's clock moved: it is checked by")
+	fmt.Println("        go test ./internal/server -run TestCloudBackupsAfterChangesOnFourDays.)")
+
 	do("POST", "/v2/mailboxes/"+group+"/messages", a.device, small)
 	f := do("GET", "/v2/mailboxes/"+group+"/messages", viewer, nil)
 	note = ""
@@ -254,13 +256,19 @@ func main() {
 	check("Fetch the group mailbox with a vendor's key", "403", code(do("GET", "/v2/mailboxes/"+group+"/messages", v.device, nil)))
 	check("Grant a viewer's device key the owner role on a group mailbox", "409",
 		code(do("PUT", "/v2/mailboxes/"+group+"/grants/keys/"+hash(viewer), a.device, `{"role":"owner"}`)))
-	// Remove the viewer and the vendor: a new group mailbox, the old one deleted, the vendor's grant removed.
+	// Remove the viewer and the vendor: a new group mailbox with the team cloud and its backups, the old one
+	// deleted, the vendor's grant removed.
 	group2 := key()
 	do("PUT", "/v2/mailboxes/"+group2, a.device, `{"kind":"group"}`)
+	do("PUT", "/v2/mailboxes/"+group2+"/cloud", a.device, small, "Rockgel-Cloud-Base", "0", "Rockgel-Cloud-Epoch", "2")
+	moved := do("POST", "/v2/mailboxes/"+group2+"/cloud/move", a.device, fmt.Sprintf(`{"from":%q}`, group))
 	do("DELETE", "/v2/mailboxes/"+group, a.device, nil)
 	do("DELETE", "/v2/mailboxes/"+vendorBox+"/grants/accounts/"+v.id, a.device, nil)
+	check("Move a team cloud's backups to the new group mailbox", "204", code(moved))
+	check("Read a team cloud with a removed viewer's key", "401", code(do("GET", "/v2/mailboxes/"+group2+"/cloud", viewer, nil)))
 	check("Fetch a mailbox with the old key after a member is removed (viewer)", "401", code(do("GET", "/v2/mailboxes/"+group+"/messages", viewer, nil)))
 	check("Fetch a mailbox after a member is removed (account)", "403", code(do("GET", "/v2/mailboxes/"+vendorBox+"/messages", v.device, nil)))
+	do("DELETE", "/v2/mailboxes/"+group2, a.device, nil)
 
 	// Invites.
 	t1, t2, t3 := key(), key(), key()
@@ -329,16 +337,16 @@ func main() {
 	check("Any request with a device key after its account is deleted", "401", code(do("GET", "/v2/account", d.device, nil)))
 	check("Sign in to a deleted account", "401", code(signIn(d.username, d.login, key())))
 
-	// New accounts from one address: 3 were made above, so the 4th and 5th work and the 6th is refused.
+	// New accounts from one address: 4 were made above, so the 5th works and the 6th is refused.
 	codes = nil
-	for _, prefix := range []string{"fourth", "fifth", "sixth"} {
+	for _, prefix := range []string{"fifth", "sixth"} {
 		extra, r := newAccount(prefix)
 		if r.status == 201 {
 			made = append(made, extra)
 		}
 		codes = append(codes, code(r))
 	}
-	check("A 6th new account from one IP address within an hour", "201 201 429", strings.Join(codes, " "))
+	check("A 6th new account from one IP address within an hour", "201 429", strings.Join(codes, " "))
 
 	// Plain HTTP: the connection must be closed with nothing returned.
 	plain, err := (&http.Client{Timeout: 10 * time.Second}).Get("http://" + strings.TrimPrefix(base, "https://") + "/v2/info")

@@ -908,8 +908,8 @@ func (s *Server) deleteAccountCall(w http.ResponseWriter, r *http.Request) error
 }
 
 // deleteAccount deletes, at once and with no way back, the account with its keyring, devices, sign-in
-// history, approvals, portal sessions, backups, invites and grants; then every mailbox it leaves with no
-// owner, such as its inbox, with their messages; then plain keys left with no mailbox (R12.7b).
+// history, approvals, portal sessions, invites and grants; then every mailbox it leaves with no
+// owner, such as its inbox, with their messages (and a group mailbox's team cloud and backups); then plain keys left with no mailbox (R12.7b).
 func (s *Server) deleteAccount(ctx context.Context, tx pgx.Tx, id []byte) error {
 	rows, err := tx.Query(ctx, `
 		SELECT mailbox_id FROM mailbox_grants WHERE account_id = $1

@@ -217,14 +217,17 @@ func TestPortalTeamsAndDeleting(t *testing.T) {
 	e.grantAccount(jane.key, vendorBox, coord, "owner")
 	e.grantAccount(jane.key, vendorBox, photo, "reader")
 	e.send(jane.key, group, make([]byte, 1000))
-	e.upload(jane.key, []byte{1})
+	e.putCloud(jane.key, group, 0, make([]byte, 500))
+	e.clock.Advance(24 * time.Hour)
+	e.putCloud(coord.key, group, 1, make([]byte, 200)) // yesterday's copy becomes a backup
+	backupDay := e.clock.Now().Add(-24 * time.Hour).UTC().Format(time.DateOnly)
 
 	cookie := e.portalSignIn(jane)
 	teams := e.portalDo("GET", "/account/api/teams", cookie, nil)
 	expect(t, 200, teams)
 	body := string(teams.body)
 	for _, want := range []string{`"yourRole":"partner"`, `{"username":"Coord","role":"coordinator"}`, `{"username":"SamR","role":"partner"}`,
-		`"viewers":1`, `"vendors":["PhotoCo"]`, `"bytes":1000`} {
+		`"viewers":1`, `"vendors":["PhotoCo"]`, `"bytes":1700`, `"cloudBackups":["` + backupDay + `"]`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("teams %s lacks %s", body, want)
 		}
@@ -235,18 +238,18 @@ func TestPortalTeamsAndDeleting(t *testing.T) {
 	}
 
 	proof := `{"currentLoginKey":"` + jane.loginKey + `"}`
+	expect(t, 404, e.portalDo("DELETE", "/account/api/backups", cookie, proof)) // account backups are gone
 	// Every change needs the header and the password again.
-	expect(t, 403, e.do("DELETE", "/account/api/backups", "", proof, "Cookie", sessionCookie+"="+cookie))
-	expect(t, 401, e.portalDo("DELETE", "/account/api/backups", cookie, `{"currentLoginKey":"`+newKey()+`"}`))
-	deleted := e.portalDo("DELETE", "/account/api/backups", cookie, proof)
-	expect(t, 204, deleted)
-	wantClearSiteData(t, "deleting backups", deleted, false) // still signed in
-	if e.count("backups") != 0 {
-		t.Fatal("backups remain")
-	}
-	// Only a partner can delete the team's data.
+	expect(t, 403, e.do("DELETE", "/account/api/teams", "", proof, "Cookie", sessionCookie+"="+cookie))
+	expect(t, 401, e.portalDo("DELETE", "/account/api/teams", cookie, `{"currentLoginKey":"`+newKey()+`"}`))
+	// Only a partner can delete the team's data, which takes the team cloud and its backups with it (R12.7e).
 	expect(t, 403, e.portalDo("DELETE", "/account/api/teams", e.portalSignIn(coord), `{"currentLoginKey":"`+coord.loginKey+`"}`))
-	expect(t, 204, e.portalDo("DELETE", "/account/api/teams", cookie, proof))
+	deleted := e.portalDo("DELETE", "/account/api/teams", cookie, proof)
+	expect(t, 204, deleted)
+	wantClearSiteData(t, "deleting the team's data", deleted, false) // still signed in
+	if e.count("team_clouds") != 0 || e.count("team_cloud_backups") != 0 || e.count("pg_largeobject_metadata") != 0 {
+		t.Fatal("the team cloud remains")
+	}
 	if e.count("mailboxes") != 0 || e.count("messages") != 0 || e.count("access_keys WHERE account_id IS NULL") != 0 {
 		t.Fatal("team data remains")
 	}

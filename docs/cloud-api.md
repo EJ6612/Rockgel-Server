@@ -17,8 +17,10 @@ used alone or only in a Wi-Fi-only team never contacts the server.
 Version 2 replaces version 1, which had no accounts. Version 1 was never released, so nothing moves across.
 
 **Team cloud.** Each group's [team cloud](#team-cloud-r117) (SRS R11.7, revision 19), one shared, encrypted
-copy of the plan that the server backs up daily, replaces each account's own cloud backups. The server code
-doesn't implement it yet: it still serves `/v2/backups` and the portal's "Delete my backups".
+copy of the plan that the server backs up daily, replaces the per-account cloud backups that version 2 first
+had: `/v2/backups` and the portal's "Delete my backups" are gone, and `/v2/info` gives `maxCloudBytes` and
+`cloudBackupsKept` in place of `maxBackupBytes` and `backupsKept`. A server upgraded to this version deletes
+any account backups it held.
 
 ## Conventions
 
@@ -552,8 +554,9 @@ as for an update.
 When the group secret is replaced, the group moves to a new group mailbox (R11.6f). Body:
 `{"from": "<old group mailbox id>"}`. Moves the old mailbox's team cloud backups to this one, so they outlive
 the old mailbox; the 3 newest are kept. The current team cloud isn't moved: the device uploads it again,
-encrypted for the new epoch. `204 No Content`; `403` unless the caller's account owns both; `404` if the old
-mailbox doesn't exist; `409` if either isn't a group mailbox.
+encrypted for the new epoch. Where both mailboxes have a backup of the same day, this mailbox's is kept.
+`204 No Content`; `400` if `from` isn't a mailbox id or is this mailbox; `403` unless the caller's account owns
+both; `404` if the old mailbox doesn't exist; `409` if either isn't a group mailbox.
 
 ---
 

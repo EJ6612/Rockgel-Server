@@ -246,7 +246,8 @@
         el("h2", { text: "Team " + (i + 1) + " (you're a " + t.yourRole + ")" }), members,
         el("p", { text: "Viewers: " + t.viewers }),
         el("p", { text: "Vendors: " + (t.vendors.length ? t.vendors.join(", ") : "none") }),
-        el("p", { text: "Last activity: " + day(t.lastUsed) + " · Data waiting on the server: " + size(t.bytes) })));
+        el("p", { text: "Team cloud backups: " + (t.cloudBackups.length ? t.cloudBackups.map(day).join(", ") : "none yet") }),
+        el("p", { text: "Last activity: " + day(t.lastUsed) + " · Space on the server: " + size(t.bytes) })));
     });
     data.vendorShares.forEach(function (v) {
       parts.push(el("div", { class: "box" },
@@ -276,16 +277,13 @@
       return function () { show(el("h1", { text: "Deleted" }), el("p", { class: "ok", text: what })); };
     }
     show(el("h1", { text: "Delete your data" }),
-      el("p", { text: "Each of these happens at once and can't be undone. The server keeps no backup copies." }),
-      section("Delete my cloud backups",
-        ["Deletes every cloud backup of your account. Your plan on your devices isn't touched."],
-        "Delete my backups", "/account/api/backups", deleted("Your cloud backups were deleted.")),
+      el("p", { text: "Each of these happens at once and can't be undone. The server keeps no copy of what is deleted." }),
       isPartner ? section("Delete my team's data on the server",
-        ["Deletes your team's mailboxes and messages from the server. Online sync stops for the whole team, including the other partner, the Day-of Coordinator, viewers and vendors.",
+        ["Deletes your team's mailboxes and messages, and its team cloud with its backups, from the server. Online sync stops for the whole team, including the other partner, the Day-of Coordinator, viewers and vendors.",
           "Everyone keeps the plan on their devices, and a partner can start a new team from it."],
         "Delete the team's data", "/account/api/teams", deleted("Your team's data was deleted from the server.")) : null,
       section("Delete my account",
-        ["Deletes, at once and with no way back: your username, keys, keyring, devices, sign-in history, cloud backups, personal inbox and your access to every team. If you're your team's last partner, the team's data on the server goes too.",
+        ["Deletes, at once and with no way back: your username, keys, keyring, devices, sign-in history, personal inbox and your access to every team. If you're your team's last partner, the team's data on the server goes too, with its team cloud and backups.",
           "It can't reach copies on devices: your plan, with your name and changes, stays on the other members' devices, and on yours until you delete it in the app."],
         "Delete my account", "/account/api/account", function () {
           document.getElementById("nav").hidden = true;

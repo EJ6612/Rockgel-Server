@@ -5,11 +5,13 @@ until a user turns them on:
 
 - **Online sync** (SRS R11.1–R11.6): the couple's devices and the people they share the plan with exchange
   changes through encrypted mailboxes.
-- **Cloud backup** (R11.7): encrypted backups that restore on any device signed into the account.
+- **Team cloud** (R11.7): one encrypted copy of each team's plan, kept up to date by the team's devices and
+  loaded by every new member or device, with a backup on each day the plan changes (3 kept) that a partner
+  can restore.
 - **Accounts** (R12): partners, Day-of Coordinators and vendors who sync through the server sign in with a
   username and password, on up to 20 devices at once. Viewers need no account.
 - **A web portal** (R12.8) at `/account`, where someone with an account sees their account, devices, sign-ins
-  and teams, and deletes their backups, their team's data or their account, at once. It also serves the
+  and teams, and deletes their team's data or their account, at once. It also serves the
   privacy policy (`/privacy`) and terms of use (`/terms`).
 
 Plans stay **zero-knowledge**: the server stores and passes on only data encrypted on the devices, with keys it
@@ -45,7 +47,7 @@ docker compose up -d
 ```
 
 Check it with `curl https://<your domain>/v2/info`, and open `https://<your domain>/account` for the web portal. In the app, choose **Use your own server** on the
-Sharing or Backup & restore screen and enter `https://<your domain>`.
+Sharing screen and enter `https://<your domain>`.
 
 Updating: `git pull && docker compose up -d --build`. The database is migrated on start. The server also
 makes a login pepper the first time; back it up (see [The login pepper](#the-login-pepper)).
@@ -150,10 +152,11 @@ R11.11b requires.
 ### Server size
 
 The defaults are for a server with **2 GB of RAM**. Most of it goes to PostgreSQL, whose cache keeps the API
-quick; the API itself is small, because backups are streamed through it in 256 KiB pieces rather than held
-whole. Measured with 8 phones each sending and then fetching 32 MiB backups at once, the API peaked at 22 MB.
+quick; the API itself is small, because team cloud copies are streamed through it in 256 KiB pieces rather
+than held whole. Measured with 8 phones each sending and then fetching 32 MiB copies at once, the API peaked at
+22 MB.
 
-| | PostgreSQL | API | Caddy | Database connections | Backups moving at once |
+| | PostgreSQL | API | Caddy | Database connections | Team cloud copies moving at once |
 |---|---|---|---|---|---|
 | 2 GB (default) | 1 GB | 128 MB | 128 MB | 10 | 4 |
 | 1 GB | 448 MB | 96 MB | 64 MB | 4 | 2 |
@@ -185,22 +188,23 @@ a second before slowing down. A shared Linode core may be slower, so plan on abo
 | Wedding day (each phone syncs about once a minute) | about 1 a second | about 500 on the same day |
 | Wedding day, every phone at its 60-a-minute limit | about 13 a second | about 40 on the same day |
 
-**Disk.** Backups take almost all of it: sync messages are deleted once fetched, or after 30 days. Each
-account keeps its 3 newest backups (R11.9a). Assuming the partners and the coordinator use cloud backup
-(9 backups per wedding), plus half again for space the database frees and reuses:
+**Disk.** Team clouds take almost all of it: sync messages are deleted once fetched, or after 30 days.
+Each wedding has one team cloud and keeps its 3 newest daily backups (R11.7e, R11.9a). A backup shares its data
+with the copy it was made from, so a wedding stores at most 4 copies of its plan. Counting 4, plus half again
+for space the database frees and reuses:
 
-| Size of each backup | Per wedding | Weddings that fit |
+| Size of the plan | Per wedding | Weddings that fit |
 |---|---|---|
-| 100 KB (a large plan, as compressed text) | about 1.5 MB | about 12,000 |
-| 500 KB (with long notes) | about 7 MB | about 2,500 |
-| 32 MiB (the maximum, e.g. with photos) | about 450 MB | about 40 |
+| 100 KB (a large plan, as compressed text) | about 0.6 MB | about 30,000 |
+| 500 KB (with long notes) | about 3 MB | about 6,000 |
+| 32 MiB (the maximum, e.g. with photos) | about 200 MB | about 90 |
 
-So without photos the CPU, at about 8,000 weddings, is the limit before the disk; with large backups, the
-disk is. The server never lets the disk fill: past 10 GB of data on the 1 GB settings (25 GB on the 2 GB
+So for a typical plan the CPU, at about 8,000 weddings, is the limit before the disk; with long notes or
+photos, the disk is. The server never lets the disk fill: past 10 GB of data on the 1 GB settings (25 GB on the 2 GB
 settings; `ROCKGEL_MAX_STORAGE_MB` in `.env` changes it), new uploads are refused with `507` until the
-clean-up or deletions free space, while everything already stored can still be read. Backup sizes here are estimated from the data model, not measured: check the size of a real
-backup to refine them. A 2 GB server has more memory for PostgreSQL's cache but the same CPU and a larger
-disk (50 GB on Linode at the time of writing), so it holds about twice as many backups.
+clean-up or deletions free space, while everything already stored can still be read. Plan sizes here are estimated from the data model, not measured: check the size of a real
+team cloud to refine them. A 2 GB server has more memory for PostgreSQL's cache but the same CPU and a larger
+disk (50 GB on Linode at the time of writing), so it holds about twice as many team clouds.
 
 ### Running the clean-up job by hand
 
@@ -263,7 +267,7 @@ error tracking, CDN or push service (T-R11b step 18). List the full set with `go
 |---|---|
 | `cmd/rockgel-server/` | The program: `serve`, `migrate`, `cleanup` |
 | `cmd/api-check/` | The check of a running server against SRS Table 4.7 |
-| `internal/server/` | The API: accounts, backups, mailboxes, invites, info; and the invite page (`/join`, `joinpage/`) |
+| `internal/server/` | The API: accounts, mailboxes, team clouds, invites, info; and the invite page (`/join`, `joinpage/`) |
 | `internal/server/accounts.go` | Accounts, sign-in, devices, approvals (R12) |
 | `internal/server/portal.go`, `portal/` | The web portal (R12.8) |
 | `internal/server/cleanup.go` | Deleting data past its limits (R11.9) |

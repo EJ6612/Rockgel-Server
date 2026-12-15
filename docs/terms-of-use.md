@@ -6,7 +6,7 @@ Whoever runs a copy of the server for others sets their own terms with `ROCKGEL_
 
 ## The service
 
-The server passes encrypted changes between the devices of a wedding team, holds encrypted cloud backups,
+The server passes encrypted changes between the devices of a wedding team, holds each team's encrypted team cloud and its daily backups,
 and keeps the accounts that partners, Day-of Coordinators and vendors use to sign in. It is free, run by one
 person, and offered as it is: there is no guarantee that it will always be available, and it may change or
 stop. Keep your plan on your devices; the server is not the only copy.

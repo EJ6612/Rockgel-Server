@@ -30,7 +30,9 @@ async function api(method, path, key, body, headers = {}) {
   }
   const res = await fetch(UPSTREAM + path, opts);
   const text = await res.text();
-  return { status: res.status, body: text ? JSON.parse(text) : {} };
+  // A team cloud comes back as bytes; only JSON answers are parsed.
+  const json = (res.headers.get("Content-Type") || "").startsWith("application/json");
+  return { status: res.status, body: text && json ? JSON.parse(text) : {} };
 }
 
 function solvePow(challenge, bits) {

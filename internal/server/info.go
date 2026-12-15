@@ -12,9 +12,9 @@ type infoBody struct {
 	Service           string `json:"service"`
 	APIVersion        int    `json:"apiVersion"`
 	ServerVersion     string `json:"serverVersion"`
-	MaxBackupBytes    int    `json:"maxBackupBytes"`
+	MaxCloudBytes     int    `json:"maxCloudBytes"`
 	MaxMessageBytes   int    `json:"maxMessageBytes"`
-	BackupsKept       int    `json:"backupsKept"`
+	CloudBackupsKept  int    `json:"cloudBackupsKept"`
 	RequestsPerMinute int    `json:"requestsPerMinute"`
 	Source            string `json:"source"`
 	Portal            string `json:"portal"`
@@ -30,7 +30,7 @@ func origin(r *http.Request) string { return "https://" + r.Host }
 func (s *Server) info(w http.ResponseWriter, r *http.Request) error {
 	writeJSON(w, http.StatusOK, infoBody{
 		Service: "rockgel-server", APIVersion: APIVersion, ServerVersion: Version,
-		MaxBackupBytes: MaxBackupBytes, MaxMessageBytes: MaxMessageBytes, BackupsKept: BackupsKept,
+		MaxCloudBytes: MaxCloudBytes, MaxMessageBytes: MaxMessageBytes, CloudBackupsKept: CloudBackupsKept,
 		RequestsPerMinute: RequestsPerMinute, Source: s.sourceURL,
 		Portal: origin(r) + "/account", PrivacyPolicy: origin(r) + "/privacy", TermsOfUse: origin(r) + "/terms",
 	})

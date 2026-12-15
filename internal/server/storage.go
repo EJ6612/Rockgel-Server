@@ -10,10 +10,10 @@ import (
 )
 
 // A cap on the data the server stores, so a full disk can't stop PostgreSQL. The per-key rate limit and
-// the limits on new accounts alone can't stop clients from filling the disk with backups or messages. Past the cap, new data is refused with 507; reading, deleting and the
+// the limits on new accounts alone can't stop clients from filling the disk with team clouds or messages. Past the cap, new data is refused with 507; reading, deleting and the
 // hourly clean-up go on as normal, and new data is accepted again once space is freed.
 //
-// What counts is the data itself: backups, messages, keyrings, and invite requests and approvals. Each request is
+// What counts is the data itself: team clouds and their backups (data they share counted once), messages, keyrings, and invite requests and approvals. Each request is
 // counted as it is accepted, and the total is measured from the database again every minute, which
 // takes in deletions, the clean-up and uploads that failed.
 
@@ -43,7 +43,8 @@ func (s *Server) reserveStorage(ctx context.Context, size int64) error {
 	if now := s.now(); g.measuredAt.IsZero() || now.Sub(g.measuredAt) >= storageRemeasure {
 		var used int64
 		if err := s.pool.QueryRow(ctx, `
-			SELECT (SELECT coalesce(sum(size_bytes), 0) FROM backups)
+			SELECT (SELECT coalesce(sum(size_bytes), 0) FROM (
+			            SELECT data_oid, size_bytes FROM team_clouds UNION SELECT data_oid, size_bytes FROM team_cloud_backups) d)
 			     + (SELECT coalesce(sum(octet_length(body)), 0) FROM messages)
 			     + (SELECT coalesce(sum(octet_length(keyring)), 0) FROM accounts)
 			     + (SELECT coalesce(sum(coalesce(octet_length(join_request), 0) + coalesce(octet_length(approval), 0)), 0)

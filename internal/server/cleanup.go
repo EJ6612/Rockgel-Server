@@ -13,13 +13,13 @@ import (
 
 // CleanupReport says how much the clean-up removed.
 type CleanupReport struct {
-	Invites, Messages, Mailboxes, Keys, Accounts, SignIns, Approvals, PortalSessions int64
+	Invites, Messages, Mailboxes, Keys, Accounts, SignIns, Approvals, PortalSessions, CloudBackups int64
 }
 
 func (c CleanupReport) String() string {
-	return fmt.Sprintf("removed %d invites, %d messages, %d mailboxes, %d device keys, %d accounts (with their backups), "+
-		"%d sign-ins, %d approvals, %d web portal sessions",
-		c.Invites, c.Messages, c.Mailboxes, c.Keys, c.Accounts, c.SignIns, c.Approvals, c.PortalSessions)
+	return fmt.Sprintf("removed %d invites, %d messages, %d mailboxes (with their team clouds), %d device keys, %d accounts, "+
+		"%d sign-ins, %d approvals, %d web portal sessions, %d old team cloud backups",
+		c.Invites, c.Messages, c.Mailboxes, c.Keys, c.Accounts, c.SignIns, c.Approvals, c.PortalSessions, c.CloudBackups)
 }
 
 // monthsAgo is the start of the UTC day n months before now.
@@ -93,6 +93,13 @@ func Cleanup(ctx context.Context, pool *pgxpool.Pool, now time.Time) (CleanupRep
 		}
 		orphans, err := forgetOrphanKeys(ctx, tx)
 		rep.Keys += orphans
+		if err != nil {
+			return err
+		}
+		// R11.7e: the team cloud backups of finished days, for clouds not updated since; the 3 newest are kept.
+		var trimmed int64
+		trimmed, err = backUpAll(ctx, tx, monthsAgo(now, 0)) // the start of today, UTC
+		rep.CloudBackups += trimmed
 		if err != nil {
 			return err
 		}

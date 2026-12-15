@@ -44,9 +44,9 @@ services:
       ROCKGEL_DATABASE_USER: rockgel
       ROCKGEL_DATABASE_PASSWORD: ${ROCKGEL_DB_PASSWORD}
       ROCKGEL_SOURCE_URL: ${ROCKGEL_SOURCE_URL:-https://github.com/ej6612/rockgel-server}
-      # Tuned for 2 GB of RAM in total: 10 database connections and 4 backups moving at once.
-      # Backups are streamed, never held whole, so the API stays small: measured at 22 MB with
-      # 8 clients sending and fetching 32 MiB backups at once. GOMEMLIMIT is a soft target for Go's
+      # Tuned for 2 GB of RAM in total: 10 database connections and 4 team cloud copies moving at once
+      # (ROCKGEL_MAX_BACKUP_TRANSFERS). They are streamed, never held whole, so the API stays small:
+      # measured at 22 MB with 8 clients sending and fetching 32 MiB copies at once. GOMEMLIMIT is a soft target for Go's
       # garbage collector, set below mem_limit.
       GOMEMLIMIT: 96MiB
       ROCKGEL_DB_POOL_SIZE: "10"

@@ -17,9 +17,9 @@ type Config struct {
 	Addr             string // where to listen, e.g. :8080
 	// Database connections. 10 suits a 2 GB server; the 1 GB settings use 4.
 	DBPoolSize int
-	// Backups uploaded or downloaded at the same time; more wait their turn.
+	// Team cloud copies (current or backups) uploaded or downloaded at the same time; more wait their turn.
 	MaxBackupTransfers int
-	// The most data (backups, messages, invites) to store, in MB; past it, new data gets 507. Set it
+	// The most data (team clouds, messages, invites) to store, in MB; past it, new data gets 507. Set it
 	// well below the free disk space (storage.go). 0 means no cap.
 	MaxStorageMB int
 	// AGPL-3.0 section 13: users of the server over a network must be offered its source.

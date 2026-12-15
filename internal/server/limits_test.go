@@ -69,41 +69,63 @@ func TestSendIsCheckedBeforeTheBody(t *testing.T) {
 	}
 }
 
-// Uploads to one account at the same time still leave only the newest three (R11.9a), with no stray data.
-func TestParallelUploadsKeepThree(t *testing.T) {
+// Devices updating the team cloud from the same version at the same time: exactly one wins, the others get
+// 409 and would merge and try again (R11.7b), and no stray data is left. Then the same on a later day, when
+// each update would also back up the previous day: still one backup.
+func TestParallelCloudUpdatesOneWins(t *testing.T) {
 	e := newEnv(t, 0)
-	key := e.newAccount("JaneDoe88").key
-	var wg sync.WaitGroup
-	statuses := make(chan int, 8)
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			statuses <- e.upload(key, randomBytes(64<<10)).status
-		}()
-	}
-	wg.Wait()
-	close(statuses)
-	for s := range statuses {
-		if s != 201 {
-			t.Fatalf("upload status %d", s)
+	tm := e.newTeam()
+	tablet, _ := e.signIn(tm.partner)
+	keys := []string{tm.partner.key, tablet, tm.coordinator.key}
+	race := func(base int) {
+		t.Helper()
+		var wg sync.WaitGroup
+		statuses := make(chan int, 8)
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				statuses <- e.putCloud(keys[i%len(keys)], tm.group, base, randomBytes(64<<10)).status
+			}()
+		}
+		wg.Wait()
+		close(statuses)
+		won := 0
+		for s := range statuses {
+			switch s {
+			case 200:
+				won++
+			case 409:
+			default:
+				t.Fatalf("update status %d", s)
+			}
+		}
+		if won != 1 {
+			t.Fatalf("%d updates from version %d won, want 1", won, base)
 		}
 	}
-	if n, lo := e.count("backups"), e.count("pg_largeobject_metadata"); n != BackupsKept || lo != BackupsKept {
-		t.Fatalf("%d backups and %d large objects, want %d of each", n, lo, BackupsKept)
+	race(0)
+	if n, lo := e.count("team_clouds"), e.count("pg_largeobject_metadata"); n != 1 || lo != 1 {
+		t.Fatalf("%d team clouds and %d large objects, want 1 of each", n, lo)
+	}
+	e.clock.Advance(24 * time.Hour)
+	race(1)
+	if n, lo := e.count("team_cloud_backups"), e.count("pg_largeobject_metadata"); n != 1 || lo != 2 {
+		t.Fatalf("%d backups and %d large objects, want 1 and 2", n, lo)
 	}
 }
 
-// A backup cut off part way leaves nothing behind.
+// A team cloud update cut off part way leaves nothing behind.
 func TestCutOffUploadLeavesNothing(t *testing.T) {
 	e := newEnv(t, 0)
-	key := e.newAccount("JaneDoe88").key
+	tm := e.newTeam()
 	conn, err := net.Dial("tcp", strings.TrimPrefix(e.url, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprintf(conn, "POST /v1/backups HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer %s\r\n"+
-		"Rockgel-Backup-Format: 1\r\nContent-Length: 1000000\r\n\r\n%s", key, strings.Repeat("x", 300_000))
+	fmt.Fprintf(conn, "PUT /v2/mailboxes/%s/cloud HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer %s\r\n"+
+		"Rockgel-Cloud-Base: 0\r\nRockgel-Cloud-Epoch: 1\r\nContent-Length: 1000000\r\n\r\n%s",
+		tm.group, tm.partner.key, strings.Repeat("x", 300_000))
 	time.Sleep(200 * time.Millisecond) // let the server start storing it
 	conn.Close()
 	deadline := time.Now().Add(5 * time.Second)
@@ -113,8 +135,8 @@ func TestCutOffUploadLeavesNothing(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if e.count("backups") != 0 {
-		t.Fatal("a backup was stored")
+	if e.count("team_clouds") != 0 {
+		t.Fatal("a team cloud was stored")
 	}
 }
 
@@ -148,15 +170,15 @@ func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
 // the total is measured again, new data is accepted.
 func TestStorageCap(t *testing.T) {
 	e := newEnvWith(t, 0, Config{MaxBackupTransfers: 4, MaxStorageMB: 1})
-	key, mailbox := e.newAccount("JaneDoe88").key, newID()
-	partner := key
-	expect(t, 201, e.upload(key, randomBytes(600<<10)))
-	expect(t, 507, e.upload(key, randomBytes(600<<10)))
+	partner, mailbox, other := e.newAccount("JaneDoe88").key, newID(), newID()
 	expect(t, 201, e.mailbox(partner, mailbox, "group"))
+	expect(t, 201, e.mailbox(partner, other, "group"))
+	expect(t, 200, e.putCloud(partner, mailbox, 0, randomBytes(600<<10)))
+	expect(t, 507, e.putCloud(partner, other, 0, randomBytes(600<<10)))
 	expect(t, 507, e.send(partner, mailbox, randomBytes(600<<10)))
 	expect(t, 201, e.send(partner, mailbox, randomBytes(1000))) // small things still fit
-	expect(t, 200, e.do("GET", "/v2/backups", key, nil))
-	expect(t, 204, e.do("DELETE", "/v2/backups", key, nil))
+	expect(t, 200, e.getCloud(partner, mailbox))
+	expect(t, 204, e.do("DELETE", "/v2/mailboxes/"+mailbox, partner, nil))
 	e.clock.Advance(storageRemeasure)
-	expect(t, 201, e.upload(key, randomBytes(600<<10)))
+	expect(t, 200, e.putCloud(partner, other, 0, randomBytes(600<<10)))
 }

@@ -48,6 +48,12 @@ const test = base.extend({
 
 const main = (page) => page.locator("#main");
 
+// putCloud uploads a first team cloud of size bytes to a group mailbox, as a partner's device does.
+function putCloud(account, mailbox, size) {
+  return api("PUT", "/v2/mailboxes/" + mailbox + "/cloud", account.key, new Uint8Array(size),
+    { "Rockgel-Cloud-Base": "0", "Rockgel-Cloud-Epoch": "1" });
+}
+
 async function signIn(page, account, { path = "/account", recovery = false } = {}) {
   await page.goto(path);
   await expect(main(page)).toContainText("Sign in to your Rockgel account");
@@ -121,9 +127,13 @@ test("shows the teams and moves between pages", async ({ page }) => {
   const account = await createAccount("Tm");
   const mailbox = b64(crypto.randomBytes(32));
   expect((await api("PUT", "/v2/mailboxes/" + mailbox, account.key, { kind: "group" })).status).toBe(201);
+  expect((await putCloud(account, mailbox, 2048)).status).toBe(200);
   await signIn(page, account, { path: "/account/teams" });
   await expect(main(page)).toContainText("Your wedding teams");
   await expect(main(page)).toContainText("Team 1 (you're a partner)");
+  // The server makes the first backup the day after a change, so a team made today has none yet.
+  await expect(main(page)).toContainText("Team cloud backups: none yet");
+  await expect(main(page)).toContainText("Space on the server: 2.0 KB");
 
   const nav = page.locator("#nav");
   await nav.getByRole("link", { name: "Account" }).click();
@@ -133,22 +143,24 @@ test("shows the teams and moves between pages", async ({ page }) => {
   await expect(main(page)).toContainText("Delete my team's data on the server");
 });
 
-test("deletes the backups, then the account", async ({ page, context }) => {
+test("deletes the team's data with its team cloud, then the account", async ({ page, context }) => {
   const account = await createAccount("Dl");
-  const upload = await api("POST", "/v2/backups", account.key, new Uint8Array([1, 2, 3]), { "Rockgel-Backup-Format": "1" });
-  expect(upload.status).toBe(201);
+  const mailbox = b64(crypto.randomBytes(32));
+  expect((await api("PUT", "/v2/mailboxes/" + mailbox, account.key, { kind: "group" })).status).toBe(201);
+  expect((await putCloud(account, mailbox, 3)).status).toBe(200);
   await signIn(page, account, { path: "/account/delete" });
   await expect(main(page)).toContainText("Delete your data");
+  await expect(main(page)).not.toContainText("Delete my cloud backups");
 
   // A wrong password changes nothing.
-  await main(page).getByRole("button", { name: "Delete my backups" }).click();
-  await confirm(page, { ...account, password: "not the password" }, "Delete my backups");
+  await main(page).getByRole("button", { name: "Delete the team's data" }).click();
+  await confirm(page, { ...account, password: "not the password" }, "Delete the team's data");
   await expect(page.locator("form.confirm").getByRole("alert")).toHaveText("wrong password");
-  expect((await api("GET", "/v2/backups", account.key)).body.backups).toHaveLength(1);
+  expect((await api("GET", "/v2/mailboxes/" + mailbox + "/cloud", account.key)).status).toBe(200);
 
-  await confirm(page, account, "Delete my backups");
-  await expect(main(page)).toContainText("Your cloud backups were deleted.");
-  expect((await api("GET", "/v2/backups", account.key)).body.backups).toHaveLength(0);
+  await confirm(page, account, "Delete the team's data");
+  await expect(main(page)).toContainText("Your team's data was deleted from the server.");
+  expect((await api("GET", "/v2/mailboxes/" + mailbox + "/cloud", account.key)).status).toBe(404);
 
   await page.locator("#nav").getByRole("link", { name: "Delete" }).click();
   await main(page).getByRole("button", { name: "Delete my account" }).click();

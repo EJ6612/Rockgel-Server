@@ -17,11 +17,11 @@ import (
 )
 
 // How long a request may take to arrive and to be answered. Without limits, a client that sends or
-// reads very slowly would hold its connection (and for a backup, a transfer slot) for ever.
+// reads very slowly would hold its connection (and for a team cloud copy, a transfer slot) for ever.
 const (
 	readTime     = time.Minute      // ordinary requests: their bodies are at most 4 MiB
 	writeTime    = 2 * time.Minute  // ordinary answers
-	transferTime = 15 * time.Minute // a 32 MiB backup over a slow phone connection (about 0.3 Mbit/s)
+	transferTime = 15 * time.Minute // a 32 MiB team cloud copy over a slow phone connection (about 0.3 Mbit/s)
 )
 
 // Server answers the Rockgel API (SRS R11.8).
@@ -29,7 +29,7 @@ type Server struct {
 	pool      *pgxpool.Pool
 	now       func() time.Time
 	limiter   *RateLimiter
-	transfers chan struct{} // one slot per backup allowed to move at once (Config.MaxBackupTransfers)
+	transfers chan struct{} // one slot per team cloud copy allowed to move at once (Config.MaxBackupTransfers)
 	storage   storageGauge  // the cap on stored data (storage.go)
 	sourceURL string
 	joinPage  joinPage // the invite page (joinpage.go)
@@ -110,12 +110,6 @@ func (s *Server) Handler() http.Handler {
 	route("GET /v2/account/approvals", s.listApprovals)
 	route("POST /v2/account/approvals/{id}", s.answerApproval)
 
-	route("POST /v2/backups", s.uploadBackup)
-	route("GET /v2/backups", s.listBackups)
-	route("GET /v2/backups/{id}", s.downloadBackup)
-	route("DELETE /v2/backups/{id}", s.deleteBackup)
-	route("DELETE /v2/backups", s.deleteAllBackups)
-
 	route("PUT /v2/mailboxes/{mailbox}", s.createMailbox)
 	route("DELETE /v2/mailboxes/{mailbox}", s.deleteMailbox)
 	route("GET /v2/mailboxes/{mailbox}/members", s.members)
@@ -128,6 +122,12 @@ func (s *Server) Handler() http.Handler {
 	route("POST /v2/mailboxes/{mailbox}/messages", s.sendMessage)
 	route("GET /v2/mailboxes/{mailbox}/messages", s.fetchMessages)
 	route("POST /v2/mailboxes/{mailbox}/ack", s.ack)
+	route("GET /v2/mailboxes/{mailbox}/cloud", s.getCloud)
+	route("PUT /v2/mailboxes/{mailbox}/cloud", s.putCloud)
+	route("GET /v2/mailboxes/{mailbox}/cloud/backups", s.listCloudBackups)
+	route("GET /v2/mailboxes/{mailbox}/cloud/backups/{id}", s.getCloudBackup)
+	route("POST /v2/mailboxes/{mailbox}/cloud/restore", s.restoreCloud)
+	route("POST /v2/mailboxes/{mailbox}/cloud/move", s.moveCloud)
 
 	route("POST /v2/invites", s.createInvite)
 	route("POST /v2/invites/{token}/request", s.requestInvite)
@@ -278,7 +278,7 @@ func readJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) e
 	return nil
 }
 
-// acquireTransfer waits for a backup slot, then gives the request longer to finish. Each backup in
+// acquireTransfer waits for a transfer slot, then gives the request longer to finish. Each team cloud copy in
 // flight holds a database connection and a chunk buffer, so only a few move at once (Config); extra
 // requests wait rather than fail.
 func (s *Server) acquireTransfer(w http.ResponseWriter, r *http.Request) (release func(), err error) {

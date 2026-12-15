@@ -116,7 +116,6 @@ func (s *Server) portalRoutes(serverRoute func(string, handler)) {
 	route("GET /account/api/account", s.portalAccount)
 	route("GET /account/api/teams", s.portalTeams)
 	route("DELETE /account/api/devices/{id}", s.portalSignOutDevice)
-	route("DELETE /account/api/backups", s.portalDeleteBackups)
 	route("DELETE /account/api/teams", s.portalDeleteTeams)
 	route("DELETE /account/api/account", s.portalDeleteAccount)
 }
@@ -370,6 +369,8 @@ type teamStatus struct {
 	Vendors  []string     `json:"vendors"`
 	LastUsed string       `json:"lastUsed"`
 	Bytes    int64        `json:"bytes"`
+	// The days of the team cloud's backups, newest first (R11.7e, R12.8b).
+	CloudBackups []string `json:"cloudBackups"`
 }
 type vendorShare struct {
 	SharedBy []string `json:"sharedBy"`
@@ -473,9 +474,22 @@ func teams(ctx context.Context, tx pgx.Tx, accountID []byte) (teamsBody, error) 
 		if t.Vendors, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
 			return body, err
 		}
-		if err := tx.QueryRow(ctx, "SELECT coalesce(sum(octet_length(body)), 0) FROM messages WHERE mailbox_id = ANY($1)",
-			append(vendorBoxes, g.id)).Scan(&t.Bytes); err != nil {
+		// The space it takes: messages waiting, and the team cloud with its backups (data they share once).
+		if err := tx.QueryRow(ctx, `
+			SELECT (SELECT coalesce(sum(octet_length(body)), 0) FROM messages WHERE mailbox_id = ANY($1))
+			     + (SELECT coalesce(sum(size_bytes), 0) FROM (
+			            SELECT data_oid, size_bytes FROM team_clouds WHERE mailbox_id = $2
+			            UNION SELECT data_oid, size_bytes FROM team_cloud_backups WHERE mailbox_id = $2) d)`,
+			append(vendorBoxes, g.id), g.id).Scan(&t.Bytes); err != nil {
 			return body, err
+		}
+		backups, err := cloudBackups(ctx, tx, g.id)
+		if err != nil {
+			return body, err
+		}
+		t.CloudBackups = []string{}
+		for _, b := range backups {
+			t.CloudBackups = append(t.CloudBackups, b.Day)
 		}
 		body.Teams = append(body.Teams, t)
 	}
@@ -509,15 +523,8 @@ func (s *Server) portalSignOutDevice(w http.ResponseWriter, r *http.Request) err
 	}))
 }
 
-func (s *Server) portalDeleteBackups(w http.ResponseWriter, r *http.Request) error {
-	return noContent(w, s.portalCall(w, r, true, func(ctx context.Context, tx pgx.Tx, a *account, _ proof) error {
-		_, err := exec(ctx, tx, "DELETE FROM backups WHERE account_id = $1", a.id)
-		return err
-	}))
-}
-
 // portalDeleteTeams deletes the team's data on the server (R12.7e): every group mailbox the account owns as
-// a partner, and the vendor mailboxes it owns, with their messages. Online sync stops for the whole team;
+// a partner, with its team cloud and backups, and the vendor mailboxes it owns, with their messages. Online sync stops for the whole team;
 // every device keeps its plan.
 func (s *Server) portalDeleteTeams(w http.ResponseWriter, r *http.Request) error {
 	return noContent(w, s.portalCall(w, r, true, func(ctx context.Context, tx pgx.Tx, a *account, _ proof) error {
