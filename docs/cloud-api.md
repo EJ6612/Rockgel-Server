@@ -176,7 +176,7 @@ answers over HTTPS with `service` equal to `rockgel-server` and an `apiVersion` 
 {
   "service": "rockgel-server",
   "apiVersion": 2,
-  "serverVersion": "0.2.42",
+  "serverVersion": "0.2.44",
   "maxCloudBytes": 33554432,
   "maxMessageBytes": 4194304,
   "cloudBackupsKept": 3,
