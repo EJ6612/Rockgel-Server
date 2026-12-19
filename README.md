@@ -26,6 +26,7 @@ anyone can run their own copy (R11.10, R11.11).
 | [docs/sync-protocol.md](docs/sync-protocol.md) | How the phones use it: keys, encryption, joining, removing members |
 | [docs/privacy-server.md](docs/privacy-server.md) | What the server stores and for how long (served at `/privacy`) |
 | [docs/terms-of-use.md](docs/terms-of-use.md) | The terms of use (served at `/terms`) |
+| [REQUIREMENTS.md](REQUIREMENTS.md) | Which SRS requirements the server has met, is building, or hasn't started |
 
 ## Run your own server
 
