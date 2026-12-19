@@ -10,8 +10,8 @@ requirement (R1–R16) and stretch requirement (S1–S11), broken down to its nu
 | ⬜ Not started | Not built yet |
 | ➖ | Belongs to another repository (the Android and iOS apps), left out of the counts |
 
-**Source:** SRS "Project Rockgel requirements", revised 20 (19 December 2026). Status as of
-version 0.2.46.
+**Source:** SRS "Project Rockgel requirements", revised 21 (19 December 2026). Status as of
+version 0.2.47.
 
 **Kept up to date with every pull request.** A pull request that builds, changes or removes anything a
 requirement covers changes its rows below in the same pull request. Then run
