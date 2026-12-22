@@ -207,7 +207,7 @@ func (s *Server) portalSignIn(w http.ResponseWriter, r *http.Request) error {
 	var pending *approvalPending
 	err := s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
-		a, recovery, err := s.checkSignIn(ctx, tx, req.Username, req.LoginKey, req.RecoveryLoginKey)
+		a, recovery, err := s.checkSignIn(ctx, tx, r, req.Username, req.LoginKey, req.RecoveryLoginKey)
 		if err != nil {
 			return err
 		}
@@ -301,7 +301,7 @@ func (s *Server) session(ctx context.Context, tx pgx.Tx, r *http.Request) ([]byt
 
 // portalCall runs fn for a signed-in portal session, in one transaction. Calls that change something must
 // carry the portal header, and take the password again ({"currentLoginKey"}).
-func (s *Server) portalCall(w http.ResponseWriter, r *http.Request, change bool, fn func(ctx context.Context, tx pgx.Tx, a *account, p proof) error) error {
+func (s *Server) portalCall(w http.ResponseWriter, r *http.Request, change bool, fn func(ctx context.Context, tx pgx.Tx, a *account) error) error {
 	var p proof
 	if change {
 		if err := requirePortalHeader(r); err != nil {
@@ -313,16 +313,16 @@ func (s *Server) portalCall(w http.ResponseWriter, r *http.Request, change bool,
 	}
 	return s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
-		_, a, err := s.session(ctx, tx, r)
+		session, a, err := s.session(ctx, tx, r)
 		if err != nil {
 			return err
 		}
 		if change {
-			if err := s.checkProof(a, p, false); err != nil {
+			if err := s.checkProof(a, session, p, false); err != nil {
 				return err
 			}
 		}
-		return fn(ctx, tx, a, p)
+		return fn(ctx, tx, a)
 	})
 }
 
@@ -346,7 +346,7 @@ func (s *Server) portalSignOut(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) portalAccount(w http.ResponseWriter, r *http.Request) error {
 	var body accountBody
-	err := s.portalCall(w, r, false, func(ctx context.Context, tx pgx.Tx, a *account, _ proof) (err error) {
+	err := s.portalCall(w, r, false, func(ctx context.Context, tx pgx.Tx, a *account) (err error) {
 		body, err = s.accountDetails(ctx, tx, a, nil)
 		return err
 	})
@@ -395,7 +395,7 @@ func groupRole(role string) string {
 
 func (s *Server) portalTeams(w http.ResponseWriter, r *http.Request) error {
 	body := teamsBody{Teams: []teamStatus{}, VendorShares: []vendorShare{}}
-	err := s.portalCall(w, r, false, func(ctx context.Context, tx pgx.Tx, a *account, _ proof) error {
+	err := s.portalCall(w, r, false, func(ctx context.Context, tx pgx.Tx, a *account) error {
 		var err error
 		body, err = teams(ctx, tx, a.id)
 		return err
@@ -451,13 +451,16 @@ func teams(ctx context.Context, tx pgx.Tx, accountID []byte) (teamsBody, error) 
 				t.Viewers++
 			}
 		}
-		// The team's vendor mailboxes are those owned by its partners or coordinator; their readers are the
-		// vendor accounts the team shares with.
+		// The team's vendor mailboxes are owned by its partners and coordinator and nobody else; their readers
+		// are the vendor accounts the team shares with. Only those this account owns too are shown: anyone can
+		// make a group and grant a role on it to an account they know of, so being in a group with someone
+		// mustn't show what that person shares elsewhere.
 		rows, err := tx.Query(ctx, `
-			SELECT v.id FROM mailboxes v
-			WHERE v.kind = 'vendor' AND EXISTS (
-				SELECT 1 FROM mailbox_grants vo JOIN mailbox_grants go ON go.account_id = vo.account_id
-				WHERE vo.mailbox_id = v.id AND vo.role = 'owner' AND go.mailbox_id = $1 AND go.role IN ('owner', 'writer'))`, g.id)
+			SELECT v.id FROM mailboxes v JOIN mailbox_grants mine ON mine.mailbox_id = v.id
+			WHERE v.kind = 'vendor' AND mine.account_id = $2 AND mine.role = 'owner' AND NOT EXISTS (
+				SELECT 1 FROM mailbox_grants o WHERE o.mailbox_id = v.id AND o.role = 'owner' AND NOT EXISTS (
+					SELECT 1 FROM mailbox_grants t
+					WHERE t.mailbox_id = $1 AND t.account_id = o.account_id AND t.role IN ('owner', 'writer')))`, g.id, accountID)
 		if err != nil {
 			return body, err
 		}
@@ -518,8 +521,8 @@ func teams(ctx context.Context, tx pgx.Tx, accountID []byte) (teamsBody, error) 
 }
 
 func (s *Server) portalSignOutDevice(w http.ResponseWriter, r *http.Request) error {
-	return noContent(w, s.portalCall(w, r, true, func(ctx context.Context, tx pgx.Tx, a *account, p proof) error {
-		return s.signOutByID(ctx, tx, a, r.PathValue("id"), p)
+	return noContent(w, s.portalCall(w, r, true, func(ctx context.Context, tx pgx.Tx, a *account) error {
+		return s.signOutByID(ctx, tx, a, r.PathValue("id"))
 	}))
 }
 
@@ -527,7 +530,7 @@ func (s *Server) portalSignOutDevice(w http.ResponseWriter, r *http.Request) err
 // a partner, with its team cloud and backups, and the vendor mailboxes it owns, with their messages. Online sync stops for the whole team;
 // every device keeps its plan.
 func (s *Server) portalDeleteTeams(w http.ResponseWriter, r *http.Request) error {
-	return noContent(w, s.portalCall(w, r, true, func(ctx context.Context, tx pgx.Tx, a *account, _ proof) error {
+	return noContent(w, s.portalCall(w, r, true, func(ctx context.Context, tx pgx.Tx, a *account) error {
 		n, err := exec(ctx, tx, `
 			DELETE FROM mailboxes m WHERE m.kind IN ('group', 'vendor') AND EXISTS (
 				SELECT 1 FROM mailbox_grants g WHERE g.mailbox_id = m.id AND g.account_id = $1 AND g.role = 'owner')
@@ -546,7 +549,7 @@ func (s *Server) portalDeleteTeams(w http.ResponseWriter, r *http.Request) error
 }
 
 func (s *Server) portalDeleteAccount(w http.ResponseWriter, r *http.Request) error {
-	err := s.portalCall(w, r, true, func(ctx context.Context, tx pgx.Tx, a *account, _ proof) error {
+	err := s.portalCall(w, r, true, func(ctx context.Context, tx pgx.Tx, a *account) error {
 		return s.deleteAccount(ctx, tx, a.id)
 	})
 	if err != nil {

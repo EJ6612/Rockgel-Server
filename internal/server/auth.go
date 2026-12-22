@@ -150,10 +150,12 @@ func (s *Server) clientIP(r *http.Request) string {
 	return host
 }
 
-// limitAddress is what the limits by IP address count: the connecting address, or for IPv6 its /64 network, since
-// one home or server has a whole /64 to choose addresses from.
-func (s *Server) limitAddress(r *http.Request) string {
-	ip := s.clientIP(r)
+// limitAddress is what the limits by IP address count: the network of the connecting address.
+func (s *Server) limitAddress(r *http.Request) string { return network(s.clientIP(r)) }
+
+// network is an IPv4 address itself, or the /64 network of an IPv6 address, since one home or server has a whole
+// /64 to choose addresses from.
+func network(ip string) string {
 	if a, err := netip.ParseAddr(ip); err == nil && a.Is6() && !a.Is4In6() {
 		if network, err := a.WithZone("").Prefix(64); err == nil {
 			return network.String()

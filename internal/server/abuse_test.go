@@ -475,7 +475,7 @@ func TestImpossibleUsernamesArentRemembered(t *testing.T) {
 				name, newKey(), deviceJSON(newReader(), newKey(), "x")), headers...))
 		}
 	}
-	if n := len(e.srv.userFails.counts); n != 0 {
+	if n := len(e.srv.passwordFails.counts) + len(e.srv.usernameFails.counts); n != 0 {
 		t.Fatalf("%d usernames kept", n)
 	}
 }

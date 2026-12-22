@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -473,24 +474,55 @@ func (s *Server) deleteDevices(ctx context.Context, tx pgx.Tx, where string, arg
 }
 
 // checkSignIn checks a username with its login key or recovery login key. A wrong key and an unknown
-// username get the same 401. Failures count toward the limit per username (docs/cloud-api.md, Limits).
-func (s *Server) checkSignIn(ctx context.Context, tx pgx.Tx, username, loginKey, recoveryKey string) (*account, bool, error) {
+// username get the same 401.
+//
+// Usernames aren't secret, so wrong passwords must never keep an account's owner out (docs/cloud-api.md,
+// Limits). They count by username and IP address, which blocks only where they come from. A higher limit for
+// all addresses together stops guessing spread over many; past it, the password still works from the addresses
+// in the account's sign-in history. The recovery code can't be guessed, so it has only a limit by address, of
+// its own, and always lets the owner in.
+func (s *Server) checkSignIn(ctx context.Context, tx pgx.Tx, r *http.Request, username, loginKey, recoveryKey string) (*account, bool, error) {
 	wrong := apiErr(http.StatusUnauthorized, "wrong username or password")
 	if !usernamePattern.MatchString(username) {
 		return nil, false, wrong // no account can have it, so there is nothing to count, or to keep in memory
 	}
-	lower := strings.ToLower(username)
-	if err := s.userFails.full(lower); err != nil {
-		return nil, false, err
+	lower, address := strings.ToLower(username), s.limitAddress(r)
+	recovery := loginKey == ""
+	text, fails := loginKey, s.passwordFails
+	if recovery {
+		text, fails = recoveryKey, s.recoveryFails
+	}
+	// Counted before the check, and taken back unless it fails, so guesses sent together can't pass the limit.
+	failed := false
+	count := func(l *RateLimiter, credential string) (func(), error) {
+		undo, err := l.take(credential)
+		return func() {
+			if err == nil && !failed {
+				undo()
+			}
+		}, err
 	}
 	fail := func() (*account, bool, error) {
-		s.userFails.add(lower)
+		failed = true
 		return nil, false, wrong
 	}
-	recovery := loginKey == ""
-	text := loginKey
-	if recovery {
-		text = recoveryKey
+	done, err := count(fails, lower+" "+address)
+	defer done()
+	if err != nil {
+		return nil, false, err
+	}
+	if !recovery {
+		done, full := count(s.usernameFails, lower)
+		defer done()
+		if full != nil {
+			known, err := s.signedInFrom(ctx, tx, lower, address)
+			if err != nil {
+				return nil, false, err
+			}
+			if !known {
+				return nil, false, full
+			}
+		}
 	}
 	key, ok := decode(text, keyBytes)
 	if !ok {
@@ -513,10 +545,23 @@ func (s *Server) checkSignIn(ctx context.Context, tx pgx.Tx, username, loginKey,
 	return a, recovery, nil
 }
 
+// signedInFrom says whether the account's sign-in history has a sign-in from address (limitAddress).
+func (s *Server) signedInFrom(ctx context.Context, tx pgx.Tx, lower, address string) (bool, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT h.ip FROM sign_ins h JOIN accounts a ON a.id = h.account_id WHERE a.username_lower = $1`, lower)
+	if err != nil {
+		return false, err
+	}
+	ips, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	return slices.ContainsFunc(ips, func(ip string) bool { return network(ip) == address }), err
+}
+
 // checkProof checks the password, or where allowed the recovery code, given again to confirm a change on
-// a signed-in device (R12.6, R12.7a). Wrong answers count toward the limit per username.
-func (s *Server) checkProof(a *account, p proof, recoveryAllowed bool) error {
-	if err := s.userFails.full(a.lower); err != nil {
+// a signed-in device (R12.6, R12.7a). Wrong answers count by device, or web portal session: by is the hash of
+// its key. So neither strangers nor whoever has a stolen device can stop the owner from signing it out.
+func (s *Server) checkProof(a *account, by []byte, p proof, recoveryAllowed bool) error {
+	undo, err := s.confirmFails.take(string(by))
+	if err != nil {
 		return err
 	}
 	text, want := p.CurrentLoginKey, a.loginHash
@@ -525,9 +570,9 @@ func (s *Server) checkProof(a *account, p proof, recoveryAllowed bool) error {
 	}
 	key, ok := decode(text, keyBytes)
 	if !ok || subtle.ConstantTimeCompare(keyedHash(s.pepper, sum256(key)), want) != 1 {
-		s.userFails.add(a.lower)
 		return apiErr(http.StatusUnauthorized, "wrong password")
 	}
+	undo()
 	return nil
 }
 
@@ -581,7 +626,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) error {
 	status := http.StatusCreated
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
-		a, recovery, err := s.checkSignIn(ctx, tx, req.Username, req.LoginKey, req.RecoveryLoginKey)
+		a, recovery, err := s.checkSignIn(ctx, tx, r, req.Username, req.LoginKey, req.RecoveryLoginKey)
 		if err != nil {
 			return err
 		}
@@ -913,7 +958,7 @@ func (s *Server) putPassword(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if err := s.checkProof(a, req.proof, true); err != nil {
+		if err := s.checkProof(a, c.keyHash, req.proof, true); err != nil {
 			return err
 		}
 		_, err = exec(ctx, tx, "UPDATE accounts SET login_hash = $1, wrapped_password = $2 WHERE id = $3", keyedHash(s.pepper, newHash), wrapped, a.id)
@@ -932,7 +977,7 @@ func (s *Server) putRecovery(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if err := s.checkProof(a, req.proof, false); err != nil {
+		if err := s.checkProof(a, c.keyHash, req.proof, false); err != nil {
 			return err
 		}
 		_, err = exec(ctx, tx, "UPDATE accounts SET recovery_hash = $1, wrapped_recovery = $2 WHERE id = $3", keyedHash(s.pepper, newHash), wrapped, a.id)
@@ -947,7 +992,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) error {
 			return errBadRequest("requireApproval is missing")
 		}
 		if !*req.RequireApproval && a.requireApproval {
-			if err := s.checkProof(a, req.proof, false); err != nil {
+			if err := s.checkProof(a, c.keyHash, req.proof, false); err != nil {
 				return err
 			}
 		}
@@ -970,14 +1015,15 @@ func (s *Server) renameSelf(w http.ResponseWriter, r *http.Request) error {
 // signOutDevice signs out another device of the account, with the password (R12.4e).
 func (s *Server) signOutDevice(w http.ResponseWriter, r *http.Request) error {
 	return accountChange(s, w, r, func(ctx context.Context, tx pgx.Tx, c *caller, a *account, req *proof) error {
-		return s.signOutByID(ctx, tx, a, r.PathValue("id"), *req)
+		if err := s.checkProof(a, c.keyHash, *req, false); err != nil {
+			return err
+		}
+		return s.signOutByID(ctx, tx, a, r.PathValue("id"))
 	})
 }
 
-func (s *Server) signOutByID(ctx context.Context, tx pgx.Tx, a *account, idText string, p proof) error {
-	if err := s.checkProof(a, p, false); err != nil {
-		return err
-	}
+// signOutByID signs out one of the account's devices. The caller has checked the password.
+func (s *Server) signOutByID(ctx context.Context, tx pgx.Tx, a *account, idText string) error {
 	id, ok := decode(idText, 16)
 	if !ok {
 		return errNotFound("no such device")
@@ -992,7 +1038,7 @@ func (s *Server) signOutByID(ctx context.Context, tx pgx.Tx, a *account, idText 
 // deleteAccountCall deletes the account at once, with the password (R12.7).
 func (s *Server) deleteAccountCall(w http.ResponseWriter, r *http.Request) error {
 	return accountChange(s, w, r, func(ctx context.Context, tx pgx.Tx, c *caller, a *account, req *proof) error {
-		if err := s.checkProof(a, *req, false); err != nil {
+		if err := s.checkProof(a, c.keyHash, *req, false); err != nil {
 			return err
 		}
 		return s.deleteAccount(ctx, tx, a.id)

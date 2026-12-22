@@ -38,7 +38,7 @@ can't add anyone to your team.
 |---|---|---|
 | Your username, hashes of your login and recovery keys, your encrypted keyring, the "Require approval" setting, and the days you signed up and last used the account | To sign you in on your devices | Until you delete your account (at once), or 12 months without use |
 | Each device signed into your account: its name (such as "Pixel 8", which you can change), platform, a hash of its key, when it signed in and the day it was last used | So you can see and sign out your devices | Until the device signs out or is signed out, or 6 months without use |
-| Your **sign-in history**: the time, the **IP address**, and the device or "web portal" of each sign-in | So you can spot sign-ins that weren't you | 30 days |
+| Your **sign-in history**: the time, the **IP address**, and the device or "web portal" of each sign-in | So you can spot sign-ins that weren't you, and so you can still sign in from an address you have used before while someone else is guessing your password | 30 days |
 | Sign-ins waiting for approval, with the device's name and IP address | So your other device can approve them | Until answered, or 10 minutes |
 | Web portal sessions (a hash of the session cookie) | To keep you signed in to the portal | Until you sign out, 30 minutes without use, or 12 hours |
 | Your team's encrypted **team cloud**: one copy of the plan shared by the team, with its version, size, the group epoch it is encrypted for, and when it last changed | So every member's device has the same plan, and a new member or device can load it | Until the team's data is deleted or online sync ends, or 6 months without use |

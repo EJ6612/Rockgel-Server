@@ -191,7 +191,7 @@ and [Project-iRockgel](https://github.com/EJ6612/Project-iRockgel/blob/main/REQU
 | R12.7b | Deletion removes everything the account has | ✅ Done | |
 | R12.7e | A partner can delete the team's data | ✅ Done | |
 | R12.8a | Web portal; the password is processed in the browser | ✅ Done | `/account` |
-| R12.8b | Shows account and team status, never planning data | ✅ Done | |
+| R12.8b | Shows account and team status, never planning data | ✅ Done | Vendors are shown only to their own team's partners and coordinator |
 | R12.8c | Deletes a team's data or the account | ✅ Done | |
 | R12.8d | Links to the privacy policy, terms and the app stores on every page | ✅ Done | |
 | R12.8e | Can't create accounts; loads nothing from elsewhere; 30-minute and 12-hour session | ✅ Done | Browser checks in `e2e/` |

@@ -37,7 +37,7 @@ const server = spawn("go", ["run", "./cmd/rockgel-server"], {
     ROCKGEL_LOGIN_PEPPER_FILE: path.join(__dirname, "login-pepper"),
     ROCKGEL_ACCOUNTS_PER_IP_HOUR: "100000",
     ROCKGEL_SIGN_INS_PER_IP_MINUTE: "100000",
-    ROCKGEL_FAILED_SIGN_INS_PER_HOUR: "100000",
+    // Failed sign-ins keep the default limit: they count by username, and each test has its own.
   },
 });
 server.on("exit", (code) => {

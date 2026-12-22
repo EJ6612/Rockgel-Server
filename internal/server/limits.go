@@ -38,7 +38,8 @@ const (
 	DefaultPowBits       = 22                  // about 4 million hashes, a few seconds on a phone
 	AccountsPerIPHour    = 5                   // new accounts from one IP address
 	SignInsPerIPMinute   = 20                  // sign-in attempts from one IP address
-	FailedSignInsPerHour = 10                  // failed sign-ins for one username
+	FailedSignInsPerHour = 10                  // failed sign-ins for one username from one IP address (checkSignIn)
+	failedSignInsTotal   = 10                  // times that, with the password, from all addresses together
 	PortalIdle           = 30 * time.Minute    // R12.8e
 	PortalMaxAge         = 12 * time.Hour      // R12.8e
 	maxOpenChallenges    = 100_000             // challenges held in memory at once

@@ -12,7 +12,8 @@ const crypto = require("crypto");
 // Messages from "debugger eval code" come from Playwright's own scripts in the page (Firefox warns when they
 // measure the page before it has loaded), not from the page's, so they don't count.
 const test = base.extend({
-  problems: [async ({ page }, use, testInfo) => {
+  expectedError: [401, { option: true }], // the one error answer a test may get
+  problems: [async ({ page, expectedError }, use, testInfo) => {
     const problems = [];
     // Requests not yet answered, and requests the browser reports as failed: printed if the test fails.
     // (Chromium can report a request as aborted after its answer arrived, when the test proxy closes the
@@ -29,7 +30,7 @@ const test = base.extend({
       failed.push(`${r.method()} ${r.url()}: ${r.failure()?.errorText}`);
     });
     page.on("console", (m) => {
-      if ((m.type() === "error" || m.type() === "warning") && !/\b401\b/.test(m.text()) &&
+      if ((m.type() === "error" || m.type() === "warning") && !new RegExp(`\\b(401|${expectedError})\\b`).test(m.text()) &&
           !m.text().includes('file: "debugger eval code"')) {
         problems.push(m.type() + ": " + m.text());
       }
@@ -108,6 +109,26 @@ test("refuses a wrong password", async ({ page }) => {
   await expect(main(page).getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
 });
 
+test.describe("after 10 wrong passwords from this address", () => {
+  test.use({ expectedError: 429 });
+
+  test("says so, and the recovery code still signs in", async ({ page }) => {
+    const account = await createAccount("Lk");
+    for (let i = 0; i < 10; i++) {
+      const wrong = await api("POST", "/v2/sessions", null, { username: account.username, loginKey: b64(crypto.randomBytes(32)),
+        device: { id: b64(crypto.randomBytes(16)), keyHash: b64(crypto.randomBytes(32)), name: "Guess", platform: "other" } });
+      expect(wrong.status).toBe(401);
+    }
+    await signIn(page, account);
+    await expect(main(page).getByRole("alert")).toHaveText(
+      "too many failed sign-ins for this username from this address; try again later, or use the recovery code");
+    await main(page).getByRole("button", { name: "Use recovery code instead" }).click();
+    await page.fill("#secret", account.recoveryCode);
+    await main(page).getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(main(page)).toContainText("Devices");
+  });
+});
+
 test("waits for approval in the app", async ({ page }) => {
   const account = await createAccount("Ap");
   expect((await api("PUT", "/v2/account/settings", account.key, { requireApproval: true })).status).toBe(204);
@@ -128,9 +149,14 @@ test("shows the teams and moves between pages", async ({ page }) => {
   const mailbox = b64(crypto.randomBytes(32));
   expect((await api("PUT", "/v2/mailboxes/" + mailbox, account.key, { kind: "group" })).status).toBe(201);
   expect((await putCloud(account, mailbox, 2048)).status).toBe(200);
+  const vendor = await createAccount("Vn");
+  const vendorBox = b64(crypto.randomBytes(32));
+  expect((await api("PUT", "/v2/mailboxes/" + vendorBox, account.key, { kind: "vendor" })).status).toBe(201);
+  expect((await api("PUT", "/v2/mailboxes/" + vendorBox + "/grants/accounts/" + vendor.id, account.key, { role: "reader" })).status).toBe(204);
   await signIn(page, account, { path: "/account/teams" });
   await expect(main(page)).toContainText("Your wedding teams");
   await expect(main(page)).toContainText("Team 1 (you're a partner)");
+  await expect(main(page)).toContainText("Vendors: " + vendor.username);
   // The server makes the first backup the day after a change, so a team made today has none yet.
   await expect(main(page)).toContainText("Team cloud backups: none yet");
   await expect(main(page)).toContainText("Space on the server: 2.0 KB");

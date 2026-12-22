@@ -128,7 +128,10 @@ be signed out without touching the others (R12.4e).
 | New accounts per IP address | 5 an hour | `429` |
 | New viewers' inboxes per IP address (made with a viewer device key; an account's don't count) | 30 an hour | `429` |
 | Sign-in attempts per IP address | 20 a minute | `429` |
-| Failed sign-ins per username | 10 an hour; then that username can't sign in until the hour is over | `429` |
+| Failed sign-ins with the password for one username, from one IP address | 10 an hour; then that address can't use that username's password until the hour is over | `429` |
+| Failed sign-ins with the password for one username, from all addresses together | 100 an hour; then only addresses in the account's sign-in history can use its password until the hour is over | `429` |
+| Failed sign-ins with the recovery code for one username, from one IP address | 10 an hour | `429` |
+| Wrong passwords or recovery codes given to confirm a change, per device key or web portal session | 10 an hour | `429` |
 | Team cloud size | 32 MiB (33,554,432 bytes) | `413 Content Too Large` |
 | Sync message size | 4 MiB; 1 MiB to a personal inbox | `413 Content Too Large` |
 | Messages waiting in a personal inbox | 1 MiB in all | `507 Insufficient Storage` until its owner has fetched them |
@@ -152,9 +155,15 @@ is deleted, the mailbox has the same limit to itself. Messages and invites count
 data. A device that gets `507` for its own account can make room by deleting mailboxes it no longer needs, such
 as the old group mailbox after the group's secret was replaced.
 
+Anyone can try to sign in with someone else's username, so wrong passwords block only where they come from. The
+recovery code, which is too long to guess, works from any address that hasn't itself failed with it 10 times. A
+signed-in device can always confirm a change, such as signing out a stolen device, whatever others have tried.
+The limits treat a username that doesn't exist like any other.
+
 The limits by IP address and username can be changed by whoever runs the server, with
 `ROCKGEL_ACCOUNTS_PER_IP_HOUR`, `ROCKGEL_INBOXES_PER_IP_HOUR`, `ROCKGEL_SIGN_INS_PER_IP_MINUTE` and
-`ROCKGEL_FAILED_SIGN_INS_PER_HOUR`, the storage for one account with `ROCKGEL_MAX_ACCOUNT_MB`, and the memory for
+`ROCKGEL_FAILED_SIGN_INS_PER_HOUR` (which sets all four limits on failures; the one for all addresses together is
+10 times as high), the storage for one account with `ROCKGEL_MAX_ACCOUNT_MB`, and the memory for
 large bodies with `ROCKGEL_BODY_MEMORY_MB`. The limits by IP address and username
 are counted in memory only, for an hour at most. All the addresses of one IPv6 /64 network, which one home or
 server has to itself, count as one. Behind an HTTPS proxy, the server
@@ -291,8 +300,9 @@ The server hashes the key it receives and compares.
   without approval: the recovery code is the way back in when no device is left. The app then asks for a new
   password ([Changing the password](#put-v2accountpassword-change-the-password)).
 
-`401` for an unknown username or a wrong password or code, the same in every case. `409` if the account
-already has 20 devices. Every successful sign-in is added to the sign-in history.
+`401` for an unknown username or a wrong password or code, the same in every case. `429` after too many of them
+([Limits](#limits)): the app offers the recovery code, which has a limit of its own. `409` if the account already
+has 20 devices. Every successful sign-in is added to the sign-in history.
 
 ### `GET /v2/sessions/{approval}`: wait for approval (no key)
 
@@ -687,7 +697,13 @@ The pages call these with the session cookie. They are part of the portal, not o
 | `DELETE /account/api/account` | Deletes the account |
 
 Each `DELETE` under `/account/api` takes `{"currentLoginKey"}` and answers `204`, `401` for a wrong password or
-an ended session, or `403` without the `Rockgel-Portal: 1` header.
+an ended session, `403` without the `Rockgel-Portal: 1` header, or `429` after 10 wrong passwords in an hour in
+this session.
+
+In `teams`, `vendors` lists the vendor accounts the team shares with, and is empty for anyone but the team's
+partners and coordinator. A vendor mailbox belongs to a team when every one of its owners is a partner or the
+coordinator there, and it is shown only to an account that is one of those owners. An account can be put in a
+group without being asked, so sharing a group with someone doesn't show what they share elsewhere.
 
 ### Deleting
 

@@ -258,7 +258,8 @@ password guesses. It makes the pepper the first time it starts, in the `server-s
 ### Accounts and the IP address
 
 An account's sign-in history keeps the IP address of each sign-in for 30 days, and the server limits
-sign-ins, new accounts and new viewers' inboxes per address (docs/cloud-api.md, Limits). Caddy passes the connecting address to the
+sign-ins, new accounts and new viewers' inboxes per address (docs/cloud-api.md, Limits). While an account has too
+many failed sign-ins, its password works only from the addresses in that history. Caddy passes the connecting address to the
 server in `X-Real-IP` (`deploy/Caddyfile`), and nothing else records it: Caddy keeps no access log and the
 server's log never includes addresses. If you put another proxy in front, make it set that header to the
 connecting address and drop any the client sent.

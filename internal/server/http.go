@@ -54,7 +54,12 @@ type Server struct {
 	ipAccounts *RateLimiter // new accounts per IP address an hour
 	ipInboxes  *RateLimiter // new viewers' inboxes per IP address an hour
 	ipSignIns  *RateLimiter // sign-in attempts and challenges per IP address a minute
-	userFails  *RateLimiter // failed sign-ins per username an hour
+
+	// Wrong passwords and recovery codes an hour (checkSignIn, checkProof).
+	passwordFails *RateLimiter // per username and IP address
+	usernameFails *RateLimiter // per username, from all addresses together
+	recoveryFails *RateLimiter // per username and IP address
+	confirmFails  *RateLimiter // per signed-in device or web portal session
 }
 
 // New makes a Server. now is the clock (tests pass their own); limiter may be nil for the default.
@@ -71,6 +76,7 @@ func New(pool *pgxpool.Pool, cfg Config, now func() time.Time, limiter *RateLimi
 	if len(cfg.AppLinks) == 0 {
 		cfg.AppLinks = DefaultAppLinks
 	}
+	fails := or(cfg.FailedSignInsPerHour, FailedSignInsPerHour)
 	return &Server{
 		pool:      pool,
 		now:       now,
@@ -93,7 +99,11 @@ func New(pool *pgxpool.Pool, cfg Config, now func() time.Time, limiter *RateLimi
 		ipAccounts: newLimiter(or(cfg.AccountsPerIPHour, AccountsPerIPHour), time.Hour, now, "too many new accounts from this address; try again later"),
 		ipInboxes:  newLimiter(or(cfg.InboxesPerIPHour, InboxesPerIPHour), time.Hour, now, "too many new inboxes from this address; try again later"),
 		ipSignIns:  newLimiter(or(cfg.SignInsPerIPMinute, SignInsPerIPMinute), time.Minute, now, "too many sign-ins from this address; try again in a minute"),
-		userFails:  newLimiter(or(cfg.FailedSignInsPerHour, FailedSignInsPerHour), time.Hour, now, "too many failed sign-ins for this username; try again later"),
+
+		passwordFails: newLimiter(fails, time.Hour, now, "too many failed sign-ins for this username from this address; try again later, or use the recovery code"),
+		usernameFails: newLimiter(fails*failedSignInsTotal, time.Hour, now, "too many failed sign-ins for this username; try again later, or use the recovery code"),
+		recoveryFails: newLimiter(fails, time.Hour, now, "too many wrong recovery codes for this username from this address; try again later"),
+		confirmFails:  newLimiter(fails, time.Hour, now, "too many wrong passwords on this device; try again later"),
 	}
 }
 
