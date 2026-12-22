@@ -155,7 +155,7 @@ and [Project-iRockgel](https://github.com/EJ6612/Project-iRockgel/blob/main/REQU
 | R11.8a | HTTPS API for accounts, team cloud, mailboxes and invites | ✅ Done | [docs/cloud-api.md](docs/cloud-api.md) |
 | R11.8b | Every request checked against a hashed per-device access key | ✅ Done | |
 | R11.8c | The database holds only hashes, encrypted data and the account records listed | ✅ Done | |
-| R11.8d | Size and rate limits; HTTPS only | ✅ Done | `internal/server/limits.go` |
+| R11.8d | Size and rate limits; HTTPS only | ✅ Done | `internal/server/limits.go`; storage per account and for viewers' inboxes (`storage.go`), and memory for large bodies (`memory.go`) |
 | R11.8e | No third-party services | ✅ Done | |
 | R11.8f | Invite page that loads nothing from elsewhere and never sees the secret | ✅ Done | |
 | R11.9a | Team cloud backups only on changed days, 3 kept | ✅ Done | |

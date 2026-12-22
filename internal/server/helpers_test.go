@@ -66,6 +66,7 @@ type testEnv struct {
 	url   string
 	clock *testClock
 	pool  *pgxpool.Pool
+	srv   *Server
 }
 
 // testPowBits keeps the proof of work quick in tests.
@@ -84,6 +85,9 @@ func generous(cfg Config) Config {
 	}
 	if cfg.AccountsPerIPHour == 0 {
 		cfg.AccountsPerIPHour = 10_000
+	}
+	if cfg.InboxesPerIPHour == 0 {
+		cfg.InboxesPerIPHour = 10_000
 	}
 	if cfg.SignInsPerIPMinute == 0 {
 		cfg.SignInsPerIPMinute = 10_000
@@ -132,7 +136,7 @@ func (e *testEnv) restart(requestsPerMinute int, cfg Config) {
 	s := New(e.pool, cfg, e.clock.Now, NewRateLimiter(requestsPerMinute, e.clock.Now), log)
 	ts := httptest.NewServer(s.Handler())
 	e.t.Cleanup(ts.Close)
-	e.url = ts.URL
+	e.url, e.srv = ts.URL, s
 }
 
 // newUUIDForTest is a well-formed backup id that names no backup.

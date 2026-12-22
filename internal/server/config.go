@@ -22,6 +22,10 @@ type Config struct {
 	// The most data (team clouds, messages, invites) to store, in MB; past it, new data gets 507. Set it
 	// well below the free disk space (storage.go). 0 means no cap.
 	MaxStorageMB int
+	// The most data one account may store, in MB (storage.go). 0 means the default.
+	MaxAccountMB int
+	// Memory for large request and answer bodies at once, in MB (memory.go). 0 means the default.
+	BodyMemoryMB int
 	// AGPL-3.0 section 13: users of the server over a network must be offered its source.
 	// If you run a modified copy for other people, point this at your modified source.
 	SourceURL string
@@ -33,8 +37,10 @@ type Config struct {
 	// The proof-of-work difficulty for creating an account, in leading zero bits (docs/cloud-api.md).
 	PowBits int
 	// Limits by IP address and username (docs/cloud-api.md, Limits), from ROCKGEL_ACCOUNTS_PER_IP_HOUR,
-	// ROCKGEL_SIGN_INS_PER_IP_MINUTE and ROCKGEL_FAILED_SIGN_INS_PER_HOUR. 0 means the default.
+	// ROCKGEL_INBOXES_PER_IP_HOUR, ROCKGEL_SIGN_INS_PER_IP_MINUTE and ROCKGEL_FAILED_SIGN_INS_PER_HOUR. 0 means
+	// the default.
 	AccountsPerIPHour    int
+	InboxesPerIPHour     int
 	SignInsPerIPMinute   int
 	FailedSignInsPerHour int
 	// The file holding the login pepper (pepper.go), made with a new random pepper if it doesn't exist; from
@@ -89,10 +95,13 @@ func ConfigFromEnv() Config {
 		DBPoolSize:           envInt("ROCKGEL_DB_POOL_SIZE", 10, 2, 50),
 		MaxBackupTransfers:   envInt("ROCKGEL_MAX_BACKUP_TRANSFERS", 4, 1, 32),
 		MaxStorageMB:         envInt("ROCKGEL_MAX_STORAGE_MB", 0, 0, 100_000_000),
+		MaxAccountMB:         envInt("ROCKGEL_MAX_ACCOUNT_MB", DefaultAccountMB, 64, 100_000_000),
+		BodyMemoryMB:         envInt("ROCKGEL_BODY_MEMORY_MB", DefaultBodyMemoryMB, 2*maxHold>>20, 100_000),
 		SourceURL:            env("ROCKGEL_SOURCE_URL", "https://github.com/ej6612/rockgel-server"),
 		ClientIPHeader:       env("ROCKGEL_CLIENT_IP_HEADER", ""),
 		PowBits:              envInt("ROCKGEL_POW_BITS", DefaultPowBits, 8, 30),
 		AccountsPerIPHour:    envInt("ROCKGEL_ACCOUNTS_PER_IP_HOUR", AccountsPerIPHour, 1, 1_000_000),
+		InboxesPerIPHour:     envInt("ROCKGEL_INBOXES_PER_IP_HOUR", InboxesPerIPHour, 1, 1_000_000),
 		SignInsPerIPMinute:   envInt("ROCKGEL_SIGN_INS_PER_IP_MINUTE", SignInsPerIPMinute, 1, 1_000_000),
 		FailedSignInsPerHour: envInt("ROCKGEL_FAILED_SIGN_INS_PER_HOUR", FailedSignInsPerHour, 1, 1_000_000),
 		LoginPepperFile:      env("ROCKGEL_LOGIN_PEPPER_FILE", ""),

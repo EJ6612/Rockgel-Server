@@ -155,7 +155,9 @@ R11.11b requires.
 The defaults are for a server with **2 GB of RAM**. Most of it goes to PostgreSQL, whose cache keeps the API
 quick; the API itself is small, because team cloud copies are streamed through it in 256 KiB pieces rather
 than held whole. Measured with 8 phones each sending and then fetching 32 MiB copies at once, the API peaked at
-22 MB.
+22 MB. Messages are held whole, so large ones share a fixed amount of memory (`ROCKGEL_BODY_MEMORY_MB`: 24 MB, or
+16 MB on the 1 GB settings) and wait their turn when it is taken. With 144 sends and fetches of 4 MiB messages and
+12 team cloud updates of 32 MiB at once, the API peaked at 109 MB, or 75 MB on the 1 GB settings.
 
 | | PostgreSQL | API | Caddy | Database connections | Team cloud copies moving at once |
 |---|---|---|---|---|---|
@@ -203,7 +205,10 @@ for space the database frees and reuses:
 So for a typical plan the CPU, at about 8,000 weddings, is the limit before the disk; with long notes or
 photos, the disk is. The server never lets the disk fill: past 10 GB of data on the 1 GB settings (25 GB on the 2 GB
 settings; `ROCKGEL_MAX_STORAGE_MB` in `.env` changes it), new uploads are refused with `507` until the
-clean-up or deletions free space, while everything already stored can still be read. Plan sizes here are estimated from the data model, not measured: check the size of a real
+clean-up or deletions free space, while everything already stored can still be read. Nobody can take all of that
+room: the mailboxes one account made hold at most 256 MB (`ROCKGEL_MAX_ACCOUNT_MB`), and viewers, who have no
+account, share a tenth of the total for their inboxes. Accounts are free, though, so if the server's log says
+`storage cap reached` on a server with few weddings, look for a run of new accounts. Plan sizes here are estimated from the data model, not measured: check the size of a real
 team cloud to refine them. A 2 GB server has more memory for PostgreSQL's cache but the same CPU and a larger
 disk (50 GB on Linode at the time of writing), so it holds about twice as many team clouds.
 
@@ -253,7 +258,7 @@ password guesses. It makes the pepper the first time it starts, in the `server-s
 ### Accounts and the IP address
 
 An account's sign-in history keeps the IP address of each sign-in for 30 days, and the server limits
-sign-ins and new accounts per address (docs/cloud-api.md, Limits). Caddy passes the connecting address to the
+sign-ins, new accounts and new viewers' inboxes per address (docs/cloud-api.md, Limits). Caddy passes the connecting address to the
 server in `X-Real-IP` (`deploy/Caddyfile`), and nothing else records it: Caddy keeps no access log and the
 server's log never includes addresses. If you put another proxy in front, make it set that header to the
 connecting address and drop any the client sent.
@@ -271,6 +276,7 @@ error tracking, CDN or push service (T-R11b step 18). List the full set with `go
 | `internal/server/` | The API: accounts, mailboxes, team clouds, invites, info; and the invite page (`/join`, `joinpage/`) |
 | `internal/server/accounts.go` | Accounts, sign-in, devices, approvals (R12) |
 | `internal/server/portal.go`, `portal/` | The web portal (R12.8) |
+| `internal/server/storage.go`, `memory.go` | Limits on stored data and on memory, so nobody can fill the server |
 | `internal/server/cleanup.go` | Deleting data past its limits (R11.9) |
 | `internal/server/migrations/` | Database schema |
 | `internal/server/api_test.go`, `portal_test.go` | Tests, including each row of SRS Table 4.7 |

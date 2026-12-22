@@ -126,21 +126,38 @@ be signed out without touching the others (R12.4e).
 |---|---|---|
 | Requests per minute, per device key, invite token, approval token or web portal session | 60 | `429 Too Many Requests` |
 | New accounts per IP address | 5 an hour | `429` |
+| New viewers' inboxes per IP address (made with a viewer device key; an account's don't count) | 30 an hour | `429` |
 | Sign-in attempts per IP address | 20 a minute | `429` |
 | Failed sign-ins per username | 10 an hour; then that username can't sign in until the hour is over | `429` |
 | Team cloud size | 32 MiB (33,554,432 bytes) | `413 Content Too Large` |
-| Sync message size | 4 MiB | `413 Content Too Large` |
+| Sync message size | 4 MiB; 1 MiB to a personal inbox | `413 Content Too Large` |
+| Messages waiting in a personal inbox | 1 MiB in all | `507 Insufficient Storage` until its owner has fetched them |
 | Keyring size | 256 KiB | `413 Content Too Large` |
 | Join request or approval size | 64 KiB | `413 Content Too Large` |
 | Team cloud backups kept | 3 newest per team cloud, one for each day it changed | Older ones are deleted |
 | Devices per account | 20 | `409` |
+| Mailboxes made by one account and not deleted | 300 | `409` |
+| Open invites per account | 200 | `409` |
+| Grants on one mailbox | 500; 10 on a personal inbox | `409` |
+| Readers on one mailbox for one device | 5 | `409` |
 | Messages per fetch | 100, and about 1 MiB (always at least one message) | `more: true` in the answer |
 | Data stored on the whole server | Set by whoever runs it (`ROCKGEL_MAX_STORAGE_MB`), so the disk never fills | `507 Insufficient Storage` on team cloud updates, sends, new accounts and invite requests or approvals; reading and deleting still work |
+| Data stored for one account: the team clouds, backups and messages in the mailboxes it made, and its invites | 256 MiB | `507` for anyone adding to them, until some is deleted or fetched |
+| Data stored in viewers' inboxes, all together | A tenth of the whole server's | `507` |
+| Memory for large messages, keyrings, join requests and approvals being sent or received at once | 24 MiB on the whole server, 8 MiB for one account | The request waits up to 20 seconds for its turn, then `503 Service Unavailable`: try again in a moment |
 | Time to send a request or read an answer | 1 minute to send, 2 to read; 15 minutes each for a team cloud or one of its backups | The connection is closed |
 
+A mailbox's data counts toward the account that made it, whoever else owns it or sends to it. Once that account
+is deleted, the mailbox has the same limit to itself. Messages and invites count 256 bytes each on top of their
+data. A device that gets `507` for its own account can make room by deleting mailboxes it no longer needs, such
+as the old group mailbox after the group's secret was replaced.
+
 The limits by IP address and username can be changed by whoever runs the server, with
-`ROCKGEL_ACCOUNTS_PER_IP_HOUR`, `ROCKGEL_SIGN_INS_PER_IP_MINUTE` and `ROCKGEL_FAILED_SIGN_INS_PER_HOUR`. They
-are counted in memory only, for an hour at most. Behind an HTTPS proxy, the server
+`ROCKGEL_ACCOUNTS_PER_IP_HOUR`, `ROCKGEL_INBOXES_PER_IP_HOUR`, `ROCKGEL_SIGN_INS_PER_IP_MINUTE` and
+`ROCKGEL_FAILED_SIGN_INS_PER_HOUR`, the storage for one account with `ROCKGEL_MAX_ACCOUNT_MB`, and the memory for
+large bodies with `ROCKGEL_BODY_MEMORY_MB`. The limits by IP address and username
+are counted in memory only, for an hour at most. All the addresses of one IPv6 /64 network, which one home or
+server has to itself, count as one. Behind an HTTPS proxy, the server
 takes the address from the header named by `ROCKGEL_CLIENT_IP_HEADER` (`X-Real-IP` with the Caddy set-up in
 this repository, which sets it to the connecting address and drops any the client sent).
 
@@ -153,7 +170,7 @@ this repository, which sets it to the connecting address and drops any the clien
 | Sign-in history: time, IP address, and the device or "web portal" | After 30 days |
 | Team cloud | With its group mailbox |
 | Team cloud backups | All but the 3 newest per team cloud; all of them with the group mailbox |
-| Mailboxes, their grants and readers | When deleted by an owner, when their last owner's account is deleted, or unused for 6 months |
+| Mailboxes, which account made each, their grants and readers | When deleted by an owner, when their last owner's account is deleted, or unused for 6 months |
 | Messages | When every registered reader has acknowledged them, or after 30 days |
 | Invites | When the joiner confirms the welcome, when declined or cancelled, an hour after the welcome was first collected, or 72 hours after creation |
 | Sign-in approvals | When answered, or after 10 minutes |
@@ -256,6 +273,7 @@ the model). The device in the request is the account's first device, signed in a
 | `403` | The challenge is unknown, expired or used, or the counter doesn't meet it |
 | `409` | That username is taken |
 | `429` | Too many new accounts from this IP address |
+| `503` | The server is busy (see [Limits](#limits)); try again in a moment |
 | `507` | The server is full |
 
 ### `POST /v2/sessions`: sign in on a device (R12.4)
@@ -402,8 +420,9 @@ A grant that breaks this table gets `409`. A mailbox always keeps at least one o
 
 Body: `{"kind": "group" | "vendor" | "inbox"}`. For `group` and `vendor`, the caller's account becomes the
 owner (a viewer device key gets `403`). For `inbox`, the caller's account, or its viewer device key, becomes
-the owner; an account has one inbox. `201 Created`, or `200 OK` if the caller already owns it. `409` if it
-exists with another owner or kind.
+the owner; an account, or a viewer device key, has one inbox. `201 Created`, or `200 OK` if the caller already
+owns it. `409` if it exists with another owner or kind, or if the caller has an inbox or too many mailboxes
+already ([Limits](#limits)). `429` for too many new viewers' inboxes from one IP address.
 
 ### `DELETE /v2/mailboxes/{mailbox}`: delete (owner)
 
@@ -414,7 +433,7 @@ backups too. Viewer device keys left with no grant are forgotten. `204 No Conten
 
 Body: `{"role": "owner" | "writer" | "reader" | "sender"}`. Replaces any earlier role. `keyHash` is
 `SHA-256(key)`: the owner never sends the other key itself. `204 No Content`; `404` for an unknown account;
-`409` if the grant breaks the table above or would leave no owner.
+`409` if the grant breaks the table above, would leave no owner, or is one too many ([Limits](#limits)).
 
 ### `DELETE /v2/mailboxes/{mailbox}/grants/accounts/{accountId}` and `.../grants/keys/{keyHash}`: remove access (owner)
 
@@ -444,8 +463,8 @@ A reader belongs to a device: with no body, the device making the call. An owner
 another member's device, so messages are kept for it from that moment
 ([sync-protocol.md](sync-protocol.md#removing-a-member-r116f)), with the body `{"accountId", "deviceId"}` (a
 device signed into an account with a grant here) or `{"keyHash"}` (a viewer's device key with a grant here).
-`403` for a non-owner registering for someone else; `409` if that device has no access to the mailbox. A
-device's readers are deleted when it signs out or is signed out, and its key's when the key is forgotten.
+`403` for a non-owner registering for someone else; `409` if that device has no access to the mailbox, or already has 5
+readers there. A device's readers are deleted when it signs out or is signed out, and its key's when the key is forgotten.
 
 ### `DELETE /v2/mailboxes/{mailbox}/readers/{reader}` (owner, writer, reader)
 
@@ -454,8 +473,10 @@ remove it; from anyone else the call changes nothing. `204 No Content`.
 
 ### `POST /v2/mailboxes/{mailbox}/messages`: send (owner, writer, sender)
 
-Body: one encrypted message, `application/octet-stream`, up to 4 MiB. `201 Created` with `{"seq": <n>}`.
-Sequence numbers start at 1 and increase by one per message in each mailbox.
+Body: one encrypted message, `application/octet-stream`, up to 4 MiB, or 1 MiB for an inbox. `201 Created` with
+`{"seq": <n>}`. Sequence numbers start at 1 and increase by one per message in each mailbox. After any other
+answer nothing was stored: on `503`, or on `507` because an inbox or the server is full, keep the message and
+send it again later ([Limits](#limits)).
 
 ### `GET /v2/mailboxes/{mailbox}/messages?after=<seq>&limit=<n>`: fetch (owner, writer, reader)
 
@@ -467,7 +488,8 @@ maximum 100) and about 1 MiB in all. A page always holds at least one message, h
 { "messages": [ { "seq": 41, "body": "<base64url>" } ], "more": false }
 ```
 
-Nothing else is returned: no sender and no time.
+Nothing else is returned: no sender and no time. `503` if the server is too busy to send a large page; try again
+in a moment.
 
 ### `POST /v2/mailboxes/{mailbox}/ack`: acknowledge (owner, writer, reader)
 
@@ -517,7 +539,7 @@ Body: the new encrypted team cloud, `application/octet-stream`, up to 32 MiB. He
 | `400` | A missing or malformed header, or an empty body |
 | `409` | `Rockgel-Cloud-Base` isn't the current version: another device updated it first. Read the newer copy, merge, and try again (or the mailbox isn't a group mailbox) |
 | `413` | Over 32 MiB |
-| `507` | The server is full (see [Limits](#limits)) |
+| `507` | The server is full, or the account that made the group mailbox has no room left (see [Limits](#limits)) |
 
 The body streams into the database as it arrives. An interrupted or refused upload leaves the current version
 as it was.
@@ -556,7 +578,8 @@ When the group secret is replaced, the group moves to a new group mailbox (R11.6
 the old mailbox; the 3 newest are kept. The current team cloud isn't moved: the device uploads it again,
 encrypted for the new epoch. Where both mailboxes have a backup of the same day, this mailbox's is kept.
 `204 No Content`; `400` if `from` isn't a mailbox id or is this mailbox; `403` unless the caller's account owns
-both; `404` if the old mailbox doesn't exist; `409` if either isn't a group mailbox.
+both; `404` if the old mailbox doesn't exist; `409` if either isn't a group mailbox; `507` if another account made
+the old mailbox and the backups don't fit in this one's room ([Limits](#limits)), and nothing is moved.
 
 ---
 
@@ -580,7 +603,7 @@ or approval is refused, so an invite still works only once.
 
 ### `POST /v2/invites`: create (inviter, account device key)
 
-Body: `{"token": "<T>"}`. The invite expires in 72 hours. `201 Created` with `{"expiresAt"}`; `409` if the
+Body: `{"token": "<T>"}`. The invite expires in 72 hours. `201 Created` with `{"expiresAt"}`; `409` if the account has 200 open invites or the
 token is already in use. Only the device that created it can see and answer it.
 
 ### `POST /v2/invites/{token}/request`: ask to join (joiner, no key)

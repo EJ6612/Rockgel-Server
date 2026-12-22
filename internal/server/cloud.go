@@ -61,15 +61,15 @@ func errNoBackup() error { return errNotFound("no such backup") }
 
 // cloudAccess checks, as authorize does, that key may use mailbox with one of the allowed roles, and marks
 // the mailbox used today. Only a group mailbox has a team cloud: another kind gets 409.
-func (s *Server) cloudAccess(ctx context.Context, tx pgx.Tx, mailbox, key []byte, allowed []string) error {
-	a, err := s.authorize(ctx, tx, mailbox, key, allowed)
+func (s *Server) cloudAccess(ctx context.Context, tx pgx.Tx, r *http.Request, mailbox, key []byte, allowed []string) (*access, error) {
+	a, err := s.authorize(ctx, tx, r, mailbox, key, allowed)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if a.kind != mailboxGroup {
-		return errConflict("only a group mailbox has a team cloud")
+		return nil, errConflict("only a group mailbox has a team cloud")
 	}
-	return nil
+	return a, nil
 }
 
 // recheckCloud repeats cloudAccess's checks in the transaction that moves the data, without marking
@@ -222,7 +222,8 @@ func (s *Server) sendCloudData(w http.ResponseWriter, r *http.Request, allowed [
 		return err
 	}
 	if err := s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		return s.cloudAccess(ctx, tx, mailbox, key, allowed)
+		_, err := s.cloudAccess(ctx, tx, r, mailbox, key, allowed)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -330,8 +331,9 @@ func (s *Server) saveCloud(w http.ResponseWriter, r *http.Request, restore bool)
 			return errNoBackup()
 		}
 	}
-	if r.ContentLength > MaxCloudBytes { // refuse at once, without waiting for a transfer slot
-		return errTooLarge()
+	claimed, err := claimedSize(r, MaxCloudBytes) // refuses at once, without waiting for a transfer slot
+	if err != nil {
+		return err
 	}
 	check := func(ctx context.Context, tx pgx.Tx) (int64, error) {
 		if restore {
@@ -341,8 +343,9 @@ func (s *Server) saveCloud(w http.ResponseWriter, r *http.Request, restore bool)
 		}
 		return checkBase(ctx, tx, mailbox, base)
 	}
+	var acc *access
 	if err := s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		if err := s.cloudAccess(ctx, tx, mailbox, key, allowed); err != nil {
+		if acc, err = s.cloudAccess(ctx, tx, r, mailbox, key, allowed); err != nil {
 			return err
 		}
 		_, err := check(ctx, tx)
@@ -350,14 +353,17 @@ func (s *Server) saveCloud(w http.ResponseWriter, r *http.Request, restore bool)
 	}); err != nil {
 		return err
 	}
-	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxCloudBytes)); err != nil {
-		return err
-	}
 	release, err := s.acquireTransfer(w, r)
 	if err != nil {
 		return err
 	}
 	defer release()
+	// Only once it is this request's turn, so requests that wait don't set aside room others could use.
+	room, err := s.reserveStorage(r.Context(), acc.pays, claimed)
+	if err != nil {
+		return err
+	}
+	defer room.close()
 	saved := cloudSaved{}
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
@@ -393,6 +399,8 @@ func (s *Server) saveCloud(w http.ResponseWriter, r *http.Request, restore bool)
 	if err != nil {
 		return err
 	}
+	room.stored(saved.SizeBytes)
+	room.replaces = true
 	writeJSON(w, http.StatusOK, saved)
 	return nil
 }
@@ -430,7 +438,7 @@ func receiveLargeObject(ctx context.Context, tx pgx.Tx, body io.Reader, limit in
 func (s *Server) listCloudBackups(w http.ResponseWriter, r *http.Request) error {
 	list := cloudBackupList{Backups: []cloudBackupInfo{}}
 	err := s.mailboxCall(r, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		if err := s.cloudAccess(ctx, tx, mailbox, key, canRead); err != nil {
+		if _, err := s.cloudAccess(ctx, tx, r, mailbox, key, canRead); err != nil {
 			return err
 		}
 		var err error
@@ -487,11 +495,38 @@ func (s *Server) moveCloud(w http.ResponseWriter, r *http.Request) error {
 	if bytes.Equal(from, mailbox) {
 		return errBadRequest("from must be another mailbox")
 	}
-	return noContent(w, s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		if err := s.cloudAccess(ctx, tx, mailbox, key, ownerOnly); err != nil {
+	check := func(ctx context.Context, tx pgx.Tx) (to, old *access, err error) {
+		if to, err = s.cloudAccess(ctx, tx, r, mailbox, key, ownerOnly); err == nil {
+			old, err = s.cloudAccess(ctx, tx, r, from, key, ownerOnly)
+		}
+		return to, old, err
+	}
+	// If another account made the old mailbox, the backups now count toward the new one's: room for them first.
+	var pays payer
+	var size int64
+	if err := s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
+		to, old, err := check(ctx, tx)
+		if err != nil || to.pays.key() == old.pays.key() {
 			return err
 		}
-		if err := s.cloudAccess(ctx, tx, from, key, ownerOnly); err != nil {
+		pays = to.pays
+		return tx.QueryRow(ctx, `
+			SELECT coalesce(sum(size_bytes), 0) FROM (
+				SELECT data_oid, size_bytes FROM team_clouds WHERE mailbox_id = $1
+				UNION SELECT data_oid, size_bytes FROM team_cloud_backups WHERE mailbox_id = $1) d`, from).Scan(&size)
+	}); err != nil {
+		return err
+	}
+	if size > 0 {
+		room, err := s.reserveShare(r.Context(), pays, size)
+		if err != nil {
+			return err
+		}
+		room.replaces = true // measured again once moved
+		defer room.close()
+	}
+	return noContent(w, s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
+		if _, _, err := check(ctx, tx); err != nil {
 			return err
 		}
 		first, second := mailbox, from

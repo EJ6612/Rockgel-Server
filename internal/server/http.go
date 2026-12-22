@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,7 +31,16 @@ type Server struct {
 	now       func() time.Time
 	limiter   *RateLimiter
 	transfers chan struct{} // one slot per team cloud copy allowed to move at once (Config.MaxBackupTransfers)
-	storage   storageGauge  // the cap on stored data (storage.go)
+	memory    *memoryBudget // for large bodies (memory.go)
+
+	// The limits on stored data (storage.go).
+	storage, guestStorage storageGauge
+	accountStorage        accountGauges
+	storageWarning        struct {
+		mu sync.Mutex
+		at time.Time
+	}
+
 	sourceURL string
 	joinPage  joinPage // the invite page (joinpage.go)
 	portal    *portal  // the web portal (portal.go)
@@ -42,6 +52,7 @@ type Server struct {
 	powBits    int
 	challenges challenges
 	ipAccounts *RateLimiter // new accounts per IP address an hour
+	ipInboxes  *RateLimiter // new viewers' inboxes per IP address an hour
 	ipSignIns  *RateLimiter // sign-in attempts and challenges per IP address a minute
 	userFails  *RateLimiter // failed sign-ins per username an hour
 }
@@ -65,16 +76,22 @@ func New(pool *pgxpool.Pool, cfg Config, now func() time.Time, limiter *RateLimi
 		now:       now,
 		limiter:   limiter,
 		transfers: make(chan struct{}, max(cfg.MaxBackupTransfers, 1)),
-		storage:   storageGauge{limit: int64(cfg.MaxStorageMB) << 20},
+		memory:    newMemoryBudget(int64(or(cfg.BodyMemoryMB, DefaultBodyMemoryMB)) << 20),
 		sourceURL: cfg.SourceURL,
 		joinPage:  newJoinPage(cfg.SourceURL, cfg.AppLinks),
 		portal:    newPortal(cfg, log),
 		log:       log,
 
+		storage:      storageGauge{limit: int64(cfg.MaxStorageMB) << 20, whenFull: storageRemeasure},
+		guestStorage: storageGauge{limit: guestLimit(int64(cfg.MaxStorageMB) << 20), whenFull: storageRemeasure},
+		accountStorage: accountGauges{limit: int64(or(cfg.MaxAccountMB, DefaultAccountMB)) << 20,
+			open: map[string]*storageGauge{}},
+
 		pepper:     cfg.LoginPepper,
 		ipHeader:   cfg.ClientIPHeader,
 		powBits:    or(cfg.PowBits, DefaultPowBits),
 		ipAccounts: newLimiter(or(cfg.AccountsPerIPHour, AccountsPerIPHour), time.Hour, now, "too many new accounts from this address; try again later"),
+		ipInboxes:  newLimiter(or(cfg.InboxesPerIPHour, InboxesPerIPHour), time.Hour, now, "too many new inboxes from this address; try again later"),
 		ipSignIns:  newLimiter(or(cfg.SignInsPerIPMinute, SignInsPerIPMinute), time.Minute, now, "too many sign-ins from this address; try again in a minute"),
 		userFails:  newLimiter(or(cfg.FailedSignInsPerHour, FailedSignInsPerHour), time.Hour, now, "too many failed sign-ins for this username; try again later"),
 	}
@@ -249,13 +266,22 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// readBody reads the whole request body, refusing with 413 past limit bytes (R11.8d). Memory grows with
-// what actually arrives, not with what the client claims it will send in Content-Length.
+// readBody reads the whole request body, refusing with 413 past limit bytes (R11.8d). Memory for a small body
+// grows with what actually arrives, not with what the client claims it will send in Content-Length; for a
+// large one the memory has been set aside already (Server.hold), and is taken once rather than by growing.
 func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, errTooLarge()
 	}
-	body, err := io.ReadAll(&bodyReader{r: http.MaxBytesReader(w, r.Body, limit)})
+	in := &bodyReader{r: http.MaxBytesReader(w, r.Body, limit)}
+	if r.ContentLength > maxJSONBytes {
+		body := make([]byte, r.ContentLength)
+		if _, err := io.ReadFull(in, body); err != nil {
+			return nil, &bodyError{err}
+		}
+		return body, nil
+	}
+	body, err := io.ReadAll(in)
 	if err != nil {
 		return nil, err
 	}

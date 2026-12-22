@@ -54,10 +54,16 @@ services:
       # Refuse new data (507) past this many MB, so a full disk can never stop the database. Sized for
       # a 50 GB disk, leaving room for the system, Docker and space PostgreSQL frees and reuses.
       ROCKGEL_MAX_STORAGE_MB: ${ROCKGEL_MAX_STORAGE_MB:-25000}
+      # The most data for one account, in MB; empty means the default. See .env.example.
+      ROCKGEL_MAX_ACCOUNT_MB: ${ROCKGEL_MAX_ACCOUNT_MB:-}
+      # Memory for large messages and keyrings on their way in or out, which are held whole; more wait their
+      # turn. Measured at 109 MB, within mem_limit, with 144 sends and fetches of 4 MiB messages at once.
+      ROCKGEL_BODY_MEMORY_MB: "24"
       # Caddy passes the connecting address in this header (deploy/Caddyfile), for the sign-in history.
       ROCKGEL_CLIENT_IP_HEADER: X-Real-IP
-      # Limits on new accounts and sign-ins; empty means the defaults. See .env.example.
+      # Limits on new accounts, viewers' inboxes and sign-ins; empty means the defaults. See .env.example.
       ROCKGEL_ACCOUNTS_PER_IP_HOUR: ${ROCKGEL_ACCOUNTS_PER_IP_HOUR:-}
+      ROCKGEL_INBOXES_PER_IP_HOUR: ${ROCKGEL_INBOXES_PER_IP_HOUR:-}
       ROCKGEL_SIGN_INS_PER_IP_MINUTE: ${ROCKGEL_SIGN_INS_PER_IP_MINUTE:-}
       ROCKGEL_FAILED_SIGN_INS_PER_HOUR: ${ROCKGEL_FAILED_SIGN_INS_PER_HOUR:-}
       # Where to get the app, on the invite page and the web portal, and your own policy and terms if you

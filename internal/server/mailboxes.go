@@ -3,8 +3,11 @@
 package server
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -63,14 +66,6 @@ type grantRequest struct {
 }
 type sentBody struct {
 	Seq int64 `json:"seq"`
-}
-type messageBody struct {
-	Seq  int64  `json:"seq"`
-	Body string `json:"body"`
-}
-type messageList struct {
-	Messages []messageBody `json:"messages"`
-	More     bool          `json:"more"`
 }
 type ackRequest struct {
 	Reader string `json:"reader"`
@@ -132,32 +127,45 @@ func roleOf(ctx context.Context, tx pgx.Tx, mailbox []byte, c *caller) (string, 
 	return role, err
 }
 
-// mailboxKind is the kind of mailbox, or "" if there is no such mailbox.
-func mailboxKind(ctx context.Context, tx pgx.Tx, mailbox []byte) (string, error) {
-	var kind string
-	err := tx.QueryRow(ctx, "SELECT kind FROM mailboxes WHERE id = $1", mailbox).Scan(&kind)
+// mailboxKind is the kind of mailbox, or "" if there is no such mailbox, and the account that made it, or nil
+// for a viewer's inbox or once that account is gone.
+func mailboxKind(ctx context.Context, tx pgx.Tx, mailbox []byte) (kind string, creator []byte, err error) {
+	err = tx.QueryRow(ctx, "SELECT kind, created_by FROM mailboxes WHERE id = $1", mailbox).Scan(&kind, &creator)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return "", nil, nil
 	}
-	return kind, err
+	return kind, creator, err
 }
 
-// access is a caller allowed on a mailbox, with its role and the mailbox's kind.
+// access is a caller allowed on a mailbox, with its role, the mailbox's kind, and whose share of the server's
+// storage and memory it uses.
 type access struct {
 	*caller
 	role, kind string
+	pays       payer
+}
+
+// mailboxPayer is whose share a mailbox uses; ip is the limitAddress of the request.
+func mailboxPayer(kind string, mailbox, creator []byte, ip string) payer {
+	switch {
+	case creator != nil:
+		return payer{account: creator}
+	case kind == mailboxInbox:
+		return payer{ip: ip} // a viewer's: only accounts make other kinds, and an account's inbox goes with it
+	}
+	return payer{account: mailbox}
 }
 
 // authorize checks that key may do something needing one of the allowed roles on mailbox, and marks the
 // mailbox as used today (for R11.9d). It answers 401 for an unknown key, including one signed out or
 // forgotten (Table 4.7, "Fetch a mailbox with the old key after a member is removed"); 403 for a key with
 // no suitable grant here (Table 4.7, "Fetch the group mailbox with a vendor's key"); 404 for no such mailbox.
-func (s *Server) authorize(ctx context.Context, tx pgx.Tx, mailbox, key []byte, allowed []string) (*access, error) {
+func (s *Server) authorize(ctx context.Context, tx pgx.Tx, r *http.Request, mailbox, key []byte, allowed []string) (*access, error) {
 	c, err := s.loadCaller(ctx, tx, key)
 	if err != nil {
 		return nil, err
 	}
-	kind, err := mailboxKind(ctx, tx, mailbox)
+	kind, creator, err := mailboxKind(ctx, tx, mailbox)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +184,7 @@ func (s *Server) authorize(ctx context.Context, tx pgx.Tx, mailbox, key []byte, 
 	}
 	day := s.today()
 	_, err = exec(ctx, tx, "UPDATE mailboxes SET last_used_on = $1 WHERE id = $2 AND last_used_on <> $1", day, mailbox)
-	return &access{c, role, kind}, err
+	return &access{c, role, kind, mailboxPayer(kind, mailbox, creator, s.limitAddress(r))}, err
 }
 
 // requireAnOwner refuses a change that would leave the mailbox with nobody able to manage it.
@@ -242,6 +250,7 @@ func (s *Server) createMailbox(w http.ResponseWriter, r *http.Request) error {
 		return errBadRequest("kind must be group, vendor or inbox")
 	}
 	created := false
+	undo := func() {}
 	err = s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
 		var c *caller
 		var err error
@@ -262,13 +271,13 @@ func (s *Server) createMailbox(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		n, err := exec(ctx, tx,
-			"INSERT INTO mailboxes (id, kind, created_at, last_used_on) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
-			mailbox, req.Kind, s.now(), s.today())
+			"INSERT INTO mailboxes (id, kind, created_at, last_used_on, created_by) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+			mailbox, req.Kind, s.now(), s.today(), c.account)
 		if err != nil {
 			return err
 		}
 		if n == 0 {
-			kind, err := mailboxKind(ctx, tx, mailbox)
+			kind, _, err := mailboxKind(ctx, tx, mailbox)
 			if err != nil {
 				return err
 			}
@@ -279,25 +288,37 @@ func (s *Server) createMailbox(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		created = true
+		if req.Kind == mailboxInbox {
+			var has bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS (SELECT 1 FROM mailbox_grants g JOIN mailboxes m ON m.id = g.mailbox_id
+				               WHERE (g.account_id = $1 OR g.key_hash = $2) AND g.role = 'owner' AND m.kind = 'inbox')`,
+				c.account, c.keyHash).Scan(&has); err != nil {
+				return err
+			}
+			if has {
+				return errConflict("this account or device already has an inbox")
+			}
+		}
 		if c.account != nil {
-			if req.Kind == mailboxInbox {
-				var has bool
-				if err := tx.QueryRow(ctx, `
-					SELECT EXISTS (SELECT 1 FROM mailbox_grants g JOIN mailboxes m ON m.id = g.mailbox_id
-					               WHERE g.account_id = $1 AND g.role = 'owner' AND m.kind = 'inbox')`, c.account).Scan(&has); err != nil {
-					return err
-				}
-				if has {
-					return errConflict("this account already has an inbox")
-				}
+			if err := atMost(ctx, tx, MaxMailboxes, "this account has too many mailboxes; delete one first",
+				"SELECT count(*) FROM mailboxes WHERE created_by = $1", c.account); err != nil {
+				return err
 			}
 			_, err = exec(ctx, tx, "INSERT INTO mailbox_grants (mailbox_id, account_id, role) VALUES ($1, $2, 'owner')", mailbox, c.account)
 		} else {
+			// Nothing else limits people with no account: any new key can make an inbox.
+			if undo, err = s.ipInboxes.take(s.limitAddress(r)); err != nil {
+				return err
+			}
 			_, err = exec(ctx, tx, "INSERT INTO mailbox_grants (mailbox_id, key_hash, role) VALUES ($1, $2, 'owner')", mailbox, c.keyHash)
 		}
 		return err
 	})
 	if err != nil {
+		if undo != nil {
+			undo()
+		}
 		return err
 	}
 	if created {
@@ -312,7 +333,7 @@ func (s *Server) createMailbox(w http.ResponseWriter, r *http.Request) error {
 // (R11.6f). Plain keys left with no mailbox are forgotten, so a removed viewer gets 401 from then on.
 func (s *Server) deleteMailbox(w http.ResponseWriter, r *http.Request) error {
 	return noContent(w, s.mailboxCall(r, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		if _, err := s.authorize(ctx, tx, mailbox, key, ownerOnly); err != nil {
+		if _, err := s.authorize(ctx, tx, r, mailbox, key, ownerOnly); err != nil {
 			return err
 		}
 		if _, err := exec(ctx, tx, "DELETE FROM mailboxes WHERE id = $1", mailbox); err != nil {
@@ -364,7 +385,7 @@ func (s *Server) grant(w http.ResponseWriter, r *http.Request) error {
 		return errBadRequest("role must be owner, writer, reader or sender")
 	}
 	return noContent(w, s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		acc, err := s.authorize(ctx, tx, mailbox, key, ownerOnly)
+		acc, err := s.authorize(ctx, tx, r, mailbox, key, ownerOnly)
 		if err != nil {
 			return err
 		}
@@ -395,6 +416,14 @@ func (s *Server) grant(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		limit := MaxGrants
+		if acc.kind == mailboxInbox {
+			limit = MaxInboxGrants
+		}
+		if err := atMost(ctx, tx, limit, "too many accounts and keys may use this mailbox; remove one first",
+			"SELECT count(*) FROM mailbox_grants WHERE mailbox_id = $1", mailbox); err != nil {
+			return err
+		}
 		return requireAnOwner(ctx, tx, mailbox)
 	}))
 }
@@ -407,7 +436,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if _, err := s.authorize(ctx, tx, mailbox, key, ownerOnly); err != nil {
+		if _, err := s.authorize(ctx, tx, r, mailbox, key, ownerOnly); err != nil {
 			return err
 		}
 		// The member's readers go with the grant: its devices can no longer fetch, so nothing should wait
@@ -444,7 +473,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) members(w http.ResponseWriter, r *http.Request) error {
 	list := memberList{Accounts: []memberAccount{}, Keys: []memberKey{}}
 	err := s.mailboxCall(r, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		if _, err := s.authorize(ctx, tx, mailbox, key, canRead); err != nil {
+		if _, err := s.authorize(ctx, tx, r, mailbox, key, canRead); err != nil {
 			return err
 		}
 		var err error
@@ -527,7 +556,7 @@ func (s *Server) addReader(w http.ResponseWriter, r *http.Request) error {
 	}
 	var acked int64
 	err = s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		acc, err := s.authorize(ctx, tx, mailbox, key, canRead)
+		acc, err := s.authorize(ctx, tx, r, mailbox, key, canRead)
 		if err != nil {
 			return err
 		}
@@ -540,11 +569,18 @@ func (s *Server) addReader(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
-		if _, err := exec(ctx, tx, `
+		added, err := exec(ctx, tx, `
 			INSERT INTO mailbox_readers (mailbox_id, reader_id, device_key_hash, acked_seq)
 			SELECT id, $1, $3, next_seq - 1 FROM mailboxes WHERE id = $2
-			ON CONFLICT (mailbox_id, reader_id) DO NOTHING`, reader, mailbox, device); err != nil {
+			ON CONFLICT (mailbox_id, reader_id) DO NOTHING`, reader, mailbox, device)
+		if err != nil {
 			return err
+		}
+		if added > 0 {
+			if err := atMost(ctx, tx, MaxReadersPerDevice, "that device has too many readers on this mailbox; remove one first",
+				"SELECT count(*) FROM mailbox_readers WHERE mailbox_id = $1 AND device_key_hash = $2", mailbox, device); err != nil {
+				return err
+			}
 		}
 		return tx.QueryRow(ctx, "SELECT acked_seq FROM mailbox_readers WHERE mailbox_id = $1 AND reader_id = $2",
 			mailbox, reader).Scan(&acked)
@@ -593,7 +629,7 @@ func (s *Server) removeReader(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		acc, err := s.authorize(ctx, tx, mailbox, key, canRead)
+		acc, err := s.authorize(ctx, tx, r, mailbox, key, canRead)
 		if err != nil {
 			return err
 		}
@@ -606,7 +642,8 @@ func (s *Server) removeReader(w http.ResponseWriter, r *http.Request) error {
 	}))
 }
 
-// sendMessage stores one encrypted, signed message (R11.4b, R11.6a), up to 4 MiB (R11.8d).
+// sendMessage stores one encrypted, signed message (R11.4b, R11.6a), up to 4 MiB (R11.8d), or 1 MiB in all for
+// a personal inbox, which gets only new group secrets.
 func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	key, mailbox, err := s.mailboxKey(r)
 	if err != nil {
@@ -614,16 +651,32 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	}
 	// Check the key before reading up to 4 MiB, so only phones allowed to send can make the server hold a
 	// message in memory. The check is repeated below, in the transaction that stores it.
+	var acc *access
 	if err := s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		_, err := s.authorize(ctx, tx, mailbox, key, canSend)
+		acc, err = s.authorize(ctx, tx, r, mailbox, key, canSend)
 		return err
 	}); err != nil {
 		return err
 	}
-	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxMessageBytes)); err != nil {
+	limit := int64(MaxMessageBytes)
+	if acc.kind == mailboxInbox {
+		limit = MaxInboxBytes
+	}
+	size, err := claimedSize(r, limit)
+	if err != nil {
 		return err
 	}
-	body, err := readBody(w, r, MaxMessageBytes)
+	release, err := s.hold(w, r, acc.pays, size)
+	if err != nil {
+		return err
+	}
+	defer release()
+	room, err := s.reserveStorage(r.Context(), acc.pays, size+rowOverhead)
+	if err != nil {
+		return err
+	}
+	defer room.close()
+	body, err := readBody(w, r, limit)
 	if err != nil {
 		return err
 	}
@@ -632,12 +685,22 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	}
 	var seq int64
 	err = s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		if _, err := s.authorize(ctx, tx, mailbox, key, canSend); err != nil {
+		if _, err := s.authorize(ctx, tx, r, mailbox, key, canSend); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(ctx, "UPDATE mailboxes SET next_seq = next_seq + 1 WHERE id = $1 RETURNING next_seq - 1",
 			mailbox).Scan(&seq); err != nil {
 			return err
+		}
+		if acc.kind == mailboxInbox { // the update above makes sends to one mailbox take turns
+			var waiting int64
+			if err := tx.QueryRow(ctx, "SELECT coalesce(sum(octet_length(body) + $2::bigint), 0) FROM messages WHERE mailbox_id = $1",
+				mailbox, rowOverhead).Scan(&waiting); err != nil {
+				return err
+			}
+			if waiting+int64(len(body)) > MaxInboxBytes {
+				return apiErr(http.StatusInsufficientStorage, "that inbox is full until its messages are fetched")
+			}
 		}
 		_, err := exec(ctx, tx, "INSERT INTO messages (mailbox_id, seq, created_at, body) VALUES ($1, $2, $3, $4)",
 			mailbox, seq, s.now(), body)
@@ -646,13 +709,21 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	room.stored(int64(len(body)) + rowOverhead)
 	writeJSON(w, http.StatusCreated, sentBody{seq})
 	return nil
 }
 
+// storedMessage is one message as stored.
+type storedMessage struct {
+	Seq  int64
+	Body []byte
+}
+
 // fetchMessages returns messages after a sequence number, oldest first, with nothing else: no sender, no
 // time (R11.4b). A page holds at most `limit` messages and about 1 MiB, so memory stays small however
-// big the messages are; `more` says there are further messages to fetch.
+// big the messages are; `more` says there are further messages to fetch. With nothing waiting, as in most
+// syncs, one short transaction answers it; otherwise the messages are read once there is memory for them.
 func (s *Server) fetchMessages(w http.ResponseWriter, r *http.Request) error {
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -660,12 +731,17 @@ func (s *Server) fetchMessages(w http.ResponseWriter, r *http.Request) error {
 		limit = MaxMessagesPerFetch
 	}
 	limit = min(max(limit, 1), MaxMessagesPerFetch)
-	list := messageList{Messages: []messageBody{}}
-	err = s.mailboxCall(r, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		if _, err := s.authorize(ctx, tx, mailbox, key, canRead); err != nil {
+	key, mailbox, err := s.mailboxKey(r)
+	if err != nil {
+		return err
+	}
+	// First the sizes, to choose how many messages fit in the page.
+	var acc *access
+	last, total, more := int64(-1), int64(0), false
+	if err := s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
+		if acc, err = s.authorize(ctx, tx, r, mailbox, key, canRead); err != nil {
 			return err
 		}
-		// First the sizes, to choose how many messages fit in the page.
 		rows, err := tx.Query(ctx,
 			"SELECT seq, octet_length(body) FROM messages WHERE mailbox_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
 			mailbox, after, limit+1)
@@ -677,40 +753,65 @@ func (s *Server) fetchMessages(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		last, total := int64(-1), int64(0)
 		for i, m := range waiting {
 			if i == limit || (i > 0 && total+m.Size > maxFetchBytes) {
-				list.More = true
+				more = true
 				break
 			}
 			last, total = m.Seq, total+m.Size
 		}
-		if last < 0 {
-			return nil
+		return nil
+	}); err != nil {
+		return err
+	}
+	if last < 0 {
+		writeMessages(w, nil, false)
+		return nil
+	}
+	// Then the messages themselves.
+	release, err := s.hold(w, r, acc.pays, total)
+	if err != nil {
+		return err
+	}
+	defer release()
+	var list []storedMessage
+	if err := s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
+		if _, err := s.authorize(ctx, tx, r, mailbox, key, canRead); err != nil {
+			return err
 		}
-		// Then the messages themselves.
-		rows, err = tx.Query(ctx, "SELECT seq, body FROM messages WHERE mailbox_id = $1 AND seq > $2 AND seq <= $3 ORDER BY seq",
+		rows, err := tx.Query(ctx, "SELECT seq, body FROM messages WHERE mailbox_id = $1 AND seq > $2 AND seq <= $3 ORDER BY seq",
 			mailbox, after, last)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var m messageBody
-			var b []byte
-			if err := rows.Scan(&m.Seq, &b); err != nil {
-				return err
-			}
-			m.Body = encode(b)
-			list.Messages = append(list.Messages, m)
-		}
-		return rows.Err()
-	})
-	if err != nil {
+		list, err = pgx.CollectRows(rows, pgx.RowToStructByPos[storedMessage])
+		return err
+	}); err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, list)
+	writeMessages(w, list, more)
 	return nil
+}
+
+// writeMessages answers a fetch: {"messages": [{"seq", "body"}, ...], "more"}. The bodies are encoded as they
+// are sent, since building the whole answer first would take several times their size in memory.
+func writeMessages(w http.ResponseWriter, list []storedMessage, more bool) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	out := bufio.NewWriter(w) // keeps the first error and then writes nothing: the client has gone
+	fmt.Fprint(out, `{"messages":[`)
+	for i, m := range list {
+		if i > 0 {
+			fmt.Fprint(out, ",")
+		}
+		fmt.Fprintf(out, `{"seq":%d,"body":"`, m.Seq)
+		body := base64.NewEncoder(base64.RawURLEncoding, out)
+		_, _ = body.Write(m.Body)
+		_ = body.Close()
+		fmt.Fprint(out, `"}`)
+	}
+	fmt.Fprintf(out, `],"more":%t}`+"\n", more)
+	_ = out.Flush()
 }
 
 // ack records that a reader has everything up to upTo, then deletes messages every reader of the mailbox
@@ -730,7 +831,7 @@ func (s *Server) ack(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	err = s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		acc, err := s.authorize(ctx, tx, mailbox, key, canRead)
+		acc, err := s.authorize(ctx, tx, r, mailbox, key, canRead)
 		if err != nil {
 			return err
 		}

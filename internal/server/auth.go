@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -147,4 +148,16 @@ func (s *Server) clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// limitAddress is what the limits by IP address count: the connecting address, or for IPv6 its /64 network, since
+// one home or server has a whole /64 to choose addresses from.
+func (s *Server) limitAddress(r *http.Request) string {
+	ip := s.clientIP(r)
+	if a, err := netip.ParseAddr(ip); err == nil && a.Is6() && !a.Is4In6() {
+		if network, err := a.WithZone("").Prefix(64); err == nil {
+			return network.String()
+		}
+	}
+	return ip
 }

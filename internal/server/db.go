@@ -26,6 +26,7 @@ var migrations = []struct {
 	{5, "V5__accounts.sql"},
 	{6, "V6__login_pepper.sql"},
 	{7, "V7__team_cloud.sql"},
+	{8, "V8__mailbox_creator.sql"},
 }
 
 // Connect opens a connection pool to PostgreSQL.

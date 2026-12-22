@@ -197,7 +197,7 @@ func (s *Server) portalSignIn(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	ip := s.clientIP(r)
-	if err := s.ipSignIns.check("signin:" + ip); err != nil {
+	if err := s.ipSignIns.check("signin:" + s.limitAddress(r)); err != nil {
 		return err
 	}
 	var req signInRequest

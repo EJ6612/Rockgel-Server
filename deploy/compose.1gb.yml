@@ -21,6 +21,8 @@ services:
       GOMEMLIMIT: 72MiB
       ROCKGEL_DB_POOL_SIZE: "4"
       ROCKGEL_MAX_BACKUP_TRANSFERS: "2"
+      # Measured at 75 MB with 144 sends and fetches of 4 MiB messages at once.
+      ROCKGEL_BODY_MEMORY_MB: "16"
       # Sized for a 25 GB disk, about 18 GB of it free for data (README, "How many weddings").
       ROCKGEL_MAX_STORAGE_MB: ${ROCKGEL_MAX_STORAGE_MB:-10000}
     mem_limit: 96m
