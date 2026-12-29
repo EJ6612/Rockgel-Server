@@ -38,7 +38,7 @@ can't add anyone to your team.
 |---|---|---|
 | Your username, hashes of your login and recovery keys, your encrypted keyring, the "Require approval" setting, and the days you signed up and last used the account | To sign you in on your devices | Until you delete your account (at once), or 12 months without use |
 | Each device signed into your account: its name (such as "Pixel 8", which you can change), platform, a hash of its key, when it signed in and the day it was last used | So you can see and sign out your devices | Until the device signs out or is signed out, or 6 months without use |
-| Your **sign-in history**: the time, the **IP address**, and the device or "web portal" of each sign-in | So you can spot sign-ins that weren't you | 30 days |
+| Your **sign-in history**: the time, the **IP address**, and the device or "web portal" of each sign-in | So you can spot sign-ins that weren't you, and so you can still sign in from an address you have used before while someone else is guessing your password | 30 days |
 | Sign-ins waiting for approval, with the device's name and IP address | So your other device can approve them | Until answered, or 10 minutes |
 | Web portal sessions (a hash of the session cookie) | To keep you signed in to the portal | Until you sign out, 30 minutes without use, or 12 hours |
 | Your team's encrypted **team cloud**: one copy of the plan shared by the team, with its version, size, the group epoch it is encrypted for, and when it last changed | So every member's device has the same plan, and a new member or device can load it | Until the team's data is deleted or online sync ends, or 6 months without use |
@@ -46,7 +46,7 @@ can't add anyone to your team.
 | Which accounts and devices may use each mailbox, and with what role (partner, coordinator, viewer, vendor) | So only your team can read its data | Until access is removed or the mailbox is deleted |
 | Encrypted sync messages | So your team's devices can exchange changes | Until every device has fetched them, and never more than 30 days |
 | Encrypted invite requests | So someone you invite can join | Until used, declined or cancelled, never more than an hour after the joiner first collects the answer, and never more than 72 hours |
-| Mailbox addresses | So devices know where to send changes | Until replaced, or 6 months without use |
+| Mailbox addresses, and which account made each | So devices know where to send changes, and no one account can use up the server's storage | Until replaced, or 6 months without use |
 | A one-way hash of each viewer's device key, and the day it was last used | To check that a request comes from that device | Until it opens no mailbox, or 6 months without use |
 
 Apart from the team cloud backups above, the server keeps no copies: data deleted from it is gone.
@@ -69,8 +69,8 @@ other members' devices, and on yours until you delete it.
 Like any server you connect to, it can see your device's IP address while connected, how big each message or
 team cloud copy is, and when it was sent. Apart from the sign-in history above, it doesn't write IP addresses or
 request contents anywhere: its logs record only the kind of request and the answer, and its web server keeps
-no access log. To slow down password guessing, it counts sign-ins and new accounts by IP address in memory,
-for an hour at most.
+no access log. To slow down password guessing and stop anyone filling the server, it counts sign-ins, new
+accounts and new viewers' inboxes by IP address in memory, for an hour at most.
 
 Opening an invite link in a browser loads a page from the team's server (`/join`), so that server sees the
 visitor's IP address, as above, and doesn't log it (SRS R11.10c). The invite's secret is the part of the link

@@ -69,7 +69,7 @@ async function createAccount(prefix) {
     device: { id: b64(crypto.randomBytes(16)), keyHash: b64(sha256(deviceKey)), name: "Test phone", platform: "android" },
   });
   if (res.status !== 201) throw new Error("create account: " + res.status + " " + JSON.stringify(res.body));
-  return { username, password: PASSWORD, recoveryCode: RECOVERY, key: b64(deviceKey) };
+  return { id: res.body.accountId, username, password: PASSWORD, recoveryCode: RECOVERY, key: b64(deviceKey) };
 }
 
 module.exports = { api, createAccount, b64 };

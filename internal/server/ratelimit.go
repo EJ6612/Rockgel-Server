@@ -51,21 +51,25 @@ func (l *RateLimiter) check(credential string) error {
 	return nil
 }
 
-// full refuses with 429 if the limit has been reached, without counting anything; add counts one event.
-// Together they limit only some outcomes, such as failed sign-ins or accounts actually created.
-func (l *RateLimiter) full(credential string) error {
+// take counts one event, or refuses with 429 if the limit has been reached. undo takes the event back, for one
+// that came to nothing. Counting first means events at the same time can't pass the limit together.
+func (l *RateLimiter) take(credential string) (undo func(), err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.roll()
 	if l.counts[credential] >= l.limit {
-		return apiErr(http.StatusTooManyRequests, l.msg)
+		return nil, apiErr(http.StatusTooManyRequests, l.msg)
 	}
-	return nil
-}
-
-func (l *RateLimiter) add(credential string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.roll()
 	l.counts[credential]++
+	period := l.period
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.period != period {
+			return
+		}
+		if l.counts[credential]--; l.counts[credential] == 0 {
+			delete(l.counts, credential)
+		}
+	}, nil
 }

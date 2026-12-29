@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,9 @@ var usernamePattern = regexp.MustCompile(`^[A-Za-z0-9_]{3,30}$`)
 
 // maxWrappedBytes bounds a wrapped account key: a version byte, a nonce, 32 bytes and a tag, with room to spare.
 const maxWrappedBytes = 256
+
+// keyringAnswer is what an answer holding a keyring may take, with its base64url and JSON forms (Server.hold).
+const keyringAnswer = 2 * MaxKeyringBytes
 
 // Request and response bodies (docs/cloud-api.md).
 type deviceBody struct {
@@ -307,7 +311,7 @@ func sixDigits() string {
 
 // challenge hands out a proof-of-work challenge for creating an account.
 func (s *Server) challenge(w http.ResponseWriter, r *http.Request) error {
-	if err := s.ipSignIns.check("challenge:" + s.clientIP(r)); err != nil {
+	if err := s.ipSignIns.check("challenge:" + s.limitAddress(r)); err != nil {
 		return err
 	}
 	text, exp, err := s.challenges.issue(s.now())
@@ -322,9 +326,25 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request) error {
 // work, and each IP address can make a few accounts an hour, so accounts can't be made in bulk (R12.2c).
 func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) error {
 	ip := s.clientIP(r)
-	if err := s.ipAccounts.full(ip); err != nil {
+	undo, err := s.ipAccounts.take(s.limitAddress(r))
+	if err != nil {
 		return err
 	}
+	created := false
+	defer func() {
+		if !created {
+			undo() // only accounts actually made count
+		}
+	}()
+	size, err := claimedSize(r, MaxKeyringBytes*2)
+	if err != nil {
+		return err
+	}
+	release, err := s.hold(w, r, payer{ip: s.limitAddress(r)}, size)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var req createAccountRequest
 	if err := readJSONLimit(w, r, &req, MaxKeyringBytes*2); err != nil {
 		return err
@@ -361,10 +381,12 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) error {
 	if !ok1 || !ok2 || !s.challenges.use(req.Challenge, s.now()) || !powOK(challenge, counter, s.powBits) {
 		return errForbidden("the proof of work is missing, used, expired or wrong")
 	}
-	if err := s.reserveStorage(r.Context(), int64(len(keyring))); err != nil {
+	id := randomBytes(16)
+	room, err := s.reserveStorage(r.Context(), payer{account: id}, int64(len(keyring)))
+	if err != nil {
 		return err
 	}
-	id := randomBytes(16)
+	defer room.close()
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
 		n, err := exec(ctx, tx, `
@@ -385,7 +407,8 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s.ipAccounts.add(ip)
+	created = true
+	room.stored(int64(len(keyring)))
 	writeJSON(w, http.StatusCreated, accountCreated{encode(id), 1})
 	return nil
 }
@@ -451,23 +474,58 @@ func (s *Server) deleteDevices(ctx context.Context, tx pgx.Tx, where string, arg
 }
 
 // checkSignIn checks a username with its login key or recovery login key. A wrong key and an unknown
-// username get the same 401. Failures count toward the limit per username (docs/cloud-api.md, Limits).
-func (s *Server) checkSignIn(ctx context.Context, tx pgx.Tx, username, loginKey, recoveryKey string) (*account, bool, error) {
-	lower := strings.ToLower(username)
-	if err := s.userFails.full(lower); err != nil {
-		return nil, false, err
+// username get the same 401.
+//
+// Usernames aren't secret, so wrong passwords must never keep an account's owner out (docs/cloud-api.md,
+// Limits). They count by username and IP address, which blocks only where they come from. A higher limit for
+// all addresses together stops guessing spread over many; past it, the password still works from the addresses
+// in the account's sign-in history. The recovery code can't be guessed, so it has only a limit by address, of
+// its own, and always lets the owner in.
+func (s *Server) checkSignIn(ctx context.Context, tx pgx.Tx, r *http.Request, username, loginKey, recoveryKey string) (*account, bool, error) {
+	wrong := apiErr(http.StatusUnauthorized, "wrong username or password")
+	if !usernamePattern.MatchString(username) {
+		return nil, false, wrong // no account can have it, so there is nothing to count, or to keep in memory
+	}
+	lower, address := strings.ToLower(username), s.limitAddress(r)
+	recovery := loginKey == ""
+	text, fails := loginKey, s.passwordFails
+	if recovery {
+		text, fails = recoveryKey, s.recoveryFails
+	}
+	// Counted before the check, and taken back unless it fails, so guesses sent together can't pass the limit.
+	failed := false
+	count := func(l *RateLimiter, credential string) (func(), error) {
+		undo, err := l.take(credential)
+		return func() {
+			if err == nil && !failed {
+				undo()
+			}
+		}, err
 	}
 	fail := func() (*account, bool, error) {
-		s.userFails.add(lower)
-		return nil, false, apiErr(http.StatusUnauthorized, "wrong username or password")
+		failed = true
+		return nil, false, wrong
 	}
-	recovery := loginKey == ""
-	text := loginKey
-	if recovery {
-		text = recoveryKey
+	done, err := count(fails, lower+" "+address)
+	defer done()
+	if err != nil {
+		return nil, false, err
+	}
+	if !recovery {
+		done, full := count(s.usernameFails, lower)
+		defer done()
+		if full != nil {
+			known, err := s.signedInFrom(ctx, tx, lower, address)
+			if err != nil {
+				return nil, false, err
+			}
+			if !known {
+				return nil, false, full
+			}
+		}
 	}
 	key, ok := decode(text, keyBytes)
-	if !ok || !usernamePattern.MatchString(username) {
+	if !ok {
 		return fail()
 	}
 	a, err := accountByName(ctx, tx, lower)
@@ -487,10 +545,23 @@ func (s *Server) checkSignIn(ctx context.Context, tx pgx.Tx, username, loginKey,
 	return a, recovery, nil
 }
 
+// signedInFrom says whether the account's sign-in history has a sign-in from address (limitAddress).
+func (s *Server) signedInFrom(ctx context.Context, tx pgx.Tx, lower, address string) (bool, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT h.ip FROM sign_ins h JOIN accounts a ON a.id = h.account_id WHERE a.username_lower = $1`, lower)
+	if err != nil {
+		return false, err
+	}
+	ips, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	return slices.ContainsFunc(ips, func(ip string) bool { return network(ip) == address }), err
+}
+
 // checkProof checks the password, or where allowed the recovery code, given again to confirm a change on
-// a signed-in device (R12.6, R12.7a). Wrong answers count toward the limit per username.
-func (s *Server) checkProof(a *account, p proof, recoveryAllowed bool) error {
-	if err := s.userFails.full(a.lower); err != nil {
+// a signed-in device (R12.6, R12.7a). Wrong answers count by device, or web portal session: by is the hash of
+// its key. So neither strangers nor whoever has a stolen device can stop the owner from signing it out.
+func (s *Server) checkProof(a *account, by []byte, p proof, recoveryAllowed bool) error {
+	undo, err := s.confirmFails.take(string(by))
+	if err != nil {
 		return err
 	}
 	text, want := p.CurrentLoginKey, a.loginHash
@@ -499,9 +570,9 @@ func (s *Server) checkProof(a *account, p proof, recoveryAllowed bool) error {
 	}
 	key, ok := decode(text, keyBytes)
 	if !ok || subtle.ConstantTimeCompare(keyedHash(s.pepper, sum256(key)), want) != 1 {
-		s.userFails.add(a.lower)
 		return apiErr(http.StatusUnauthorized, "wrong password")
 	}
+	undo()
 	return nil
 }
 
@@ -535,7 +606,7 @@ func (s *Server) newApproval(ctx context.Context, tx pgx.Tx, a *account, kind, i
 // signIn signs a device into an account (R12.4): at once, or once a signed-in device approves (R12.5).
 func (s *Server) signIn(w http.ResponseWriter, r *http.Request) error {
 	ip := s.clientIP(r)
-	if err := s.ipSignIns.check("signin:" + ip); err != nil {
+	if err := s.ipSignIns.check("signin:" + s.limitAddress(r)); err != nil {
 		return err
 	}
 	var req signInRequest
@@ -546,11 +617,16 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	release, err := s.hold(w, r, signInPayer(s.limitAddress(r)), keyringAnswer)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var body any
 	status := http.StatusCreated
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
-		a, recovery, err := s.checkSignIn(ctx, tx, req.Username, req.LoginKey, req.RecoveryLoginKey)
+		a, recovery, err := s.checkSignIn(ctx, tx, r, req.Username, req.LoginKey, req.RecoveryLoginKey)
 		if err != nil {
 			return err
 		}
@@ -599,11 +675,29 @@ func (s *Server) approvalByToken(ctx context.Context, tx pgx.Tx, r *http.Request
 // waitForApproval: the new device asks whether its sign-in was approved. 202 while waiting; 201 with the
 // sign-in once approved; 410 if declined or expired.
 func (s *Server) waitForApproval(w http.ResponseWriter, r *http.Request) error {
-	var body *signedIn
-	err := s.inTx(r.Context(), func(tx pgx.Tx) error {
+	// Most calls only learn that nobody has answered yet.
+	waiting := false
+	if err := s.inTx(r.Context(), func(tx pgx.Tx) error {
+		_, _, approved, _, _, err := s.approvalByToken(r.Context(), tx, r, "device")
+		waiting = !approved
+		return err
+	}); err != nil {
+		return err
+	}
+	if waiting {
+		writeJSON(w, http.StatusAccepted, pendingBody{"waiting"})
+		return nil
+	}
+	release, err := s.hold(w, r, signInPayer(s.limitAddress(r)), keyringAnswer)
+	if err != nil {
+		return err
+	}
+	defer release()
+	var body signedIn
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
-		id, accountID, approved, d, ip, err := s.approvalByToken(ctx, tx, r, "device")
-		if err != nil || !approved {
+		id, accountID, _, d, ip, err := s.approvalByToken(ctx, tx, r, "device") // once approved, it stays so
+		if err != nil {
 			return err
 		}
 		a, err := accountByID(ctx, tx, accountID)
@@ -613,17 +707,12 @@ func (s *Server) waitForApproval(w http.ResponseWriter, r *http.Request) error {
 		if err := s.addDevice(ctx, tx, a.id, d, ip); err != nil {
 			return err
 		}
-		b := signedInBody(a, false)
-		body = &b
+		body = signedInBody(a, false)
 		_, err = exec(ctx, tx, "DELETE FROM approvals WHERE id = $1", id)
 		return err
 	})
 	if err != nil {
 		return err
-	}
-	if body == nil {
-		writeJSON(w, http.StatusAccepted, pendingBody{"waiting"})
-		return nil
 	}
 	writeJSON(w, http.StatusCreated, body)
 	return nil
@@ -636,6 +725,11 @@ func (s *Server) accountCall(r *http.Request, fn func(ctx context.Context, tx pg
 	if err != nil {
 		return err
 	}
+	return s.accountTx(r, key, fn)
+}
+
+// accountTx is accountCall for a key already checked by authenticate.
+func (s *Server) accountTx(r *http.Request, key []byte, fn func(ctx context.Context, tx pgx.Tx, c *caller, a *account) error) error {
 	return s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
 		c, err := s.requireAccount(ctx, tx, key)
@@ -649,6 +743,23 @@ func (s *Server) accountCall(r *http.Request, fn func(ctx context.Context, tx pg
 		return fn(ctx, tx, c, a)
 	})
 }
+
+// accountPayer checks key as requireAccount does, in a short transaction of its own, and returns its account
+// as the payer for what follows.
+func (s *Server) accountPayer(r *http.Request, key []byte) (by payer, err error) {
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		c, err := s.requireAccount(r.Context(), tx, key)
+		if err == nil {
+			by.account = c.account
+		}
+		return err
+	})
+	return by, err
+}
+
+// signInPayer is the payer for a sign-in, whose account isn't known yet. It isn't a guest: people signing in
+// have accounts, and mustn't have to wait for those who don't.
+func signInPayer(ip string) payer { return payer{account: []byte("sign-in from " + ip)} }
 
 func noContent(w http.ResponseWriter, err error) error {
 	if err == nil {
@@ -724,8 +835,21 @@ func (s *Server) getAccount(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) getKeyring(w http.ResponseWriter, r *http.Request) error {
+	key, err := s.authenticate(r)
+	if err != nil {
+		return err
+	}
+	by, err := s.accountPayer(r, key)
+	if err != nil {
+		return err
+	}
+	release, err := s.hold(w, r, by, keyringAnswer)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var body keyringBody
-	err := s.accountCall(r, func(ctx context.Context, tx pgx.Tx, c *caller, a *account) error {
+	err = s.accountTx(r, key, func(ctx context.Context, tx pgx.Tx, c *caller, a *account) error {
 		body = keyringBody{encode(a.keyring), a.keyringVersion}
 		return nil
 	})
@@ -743,6 +867,19 @@ func (s *Server) putKeyring(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	size, err := claimedSize(r, MaxKeyringBytes*2)
+	if err != nil {
+		return err
+	}
+	by, err := s.accountPayer(r, key) // checks the key before reading up to 512 KiB, as sendMessage does
+	if err != nil {
+		return err
+	}
+	release, err := s.hold(w, r, by, size)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var req keyringPut
 	if err := readJSONLimit(w, r, &req, MaxKeyringBytes*2); err != nil {
 		return err
@@ -821,7 +958,7 @@ func (s *Server) putPassword(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if err := s.checkProof(a, req.proof, true); err != nil {
+		if err := s.checkProof(a, c.keyHash, req.proof, true); err != nil {
 			return err
 		}
 		_, err = exec(ctx, tx, "UPDATE accounts SET login_hash = $1, wrapped_password = $2 WHERE id = $3", keyedHash(s.pepper, newHash), wrapped, a.id)
@@ -840,7 +977,7 @@ func (s *Server) putRecovery(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if err := s.checkProof(a, req.proof, false); err != nil {
+		if err := s.checkProof(a, c.keyHash, req.proof, false); err != nil {
 			return err
 		}
 		_, err = exec(ctx, tx, "UPDATE accounts SET recovery_hash = $1, wrapped_recovery = $2 WHERE id = $3", keyedHash(s.pepper, newHash), wrapped, a.id)
@@ -855,7 +992,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) error {
 			return errBadRequest("requireApproval is missing")
 		}
 		if !*req.RequireApproval && a.requireApproval {
-			if err := s.checkProof(a, req.proof, false); err != nil {
+			if err := s.checkProof(a, c.keyHash, req.proof, false); err != nil {
 				return err
 			}
 		}
@@ -878,14 +1015,15 @@ func (s *Server) renameSelf(w http.ResponseWriter, r *http.Request) error {
 // signOutDevice signs out another device of the account, with the password (R12.4e).
 func (s *Server) signOutDevice(w http.ResponseWriter, r *http.Request) error {
 	return accountChange(s, w, r, func(ctx context.Context, tx pgx.Tx, c *caller, a *account, req *proof) error {
-		return s.signOutByID(ctx, tx, a, r.PathValue("id"), *req)
+		if err := s.checkProof(a, c.keyHash, *req, false); err != nil {
+			return err
+		}
+		return s.signOutByID(ctx, tx, a, r.PathValue("id"))
 	})
 }
 
-func (s *Server) signOutByID(ctx context.Context, tx pgx.Tx, a *account, idText string, p proof) error {
-	if err := s.checkProof(a, p, false); err != nil {
-		return err
-	}
+// signOutByID signs out one of the account's devices. The caller has checked the password.
+func (s *Server) signOutByID(ctx context.Context, tx pgx.Tx, a *account, idText string) error {
 	id, ok := decode(idText, 16)
 	if !ok {
 		return errNotFound("no such device")
@@ -900,7 +1038,7 @@ func (s *Server) signOutByID(ctx context.Context, tx pgx.Tx, a *account, idText 
 // deleteAccountCall deletes the account at once, with the password (R12.7).
 func (s *Server) deleteAccountCall(w http.ResponseWriter, r *http.Request) error {
 	return accountChange(s, w, r, func(ctx context.Context, tx pgx.Tx, c *caller, a *account, req *proof) error {
-		if err := s.checkProof(a, *req, false); err != nil {
+		if err := s.checkProof(a, c.keyHash, *req, false); err != nil {
 			return err
 		}
 		return s.deleteAccount(ctx, tx, a.id)

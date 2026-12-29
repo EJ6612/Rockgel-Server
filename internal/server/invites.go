@@ -120,6 +120,49 @@ func (s *Server) inviterCall(r *http.Request) (key, tokenHash []byte, err error)
 	return key, sum256(token), nil
 }
 
+// inviteBlob is what an answer holding a join request or approval may take, with its base64url and JSON forms
+// (Server.hold).
+const inviteBlob = 2 * MaxInviteBlobBytes
+
+// invitePayer is whose share an invite's data uses: the inviter's, for the joiner's calls too. It answers 410
+// unless the invite is live.
+func (s *Server) invitePayer(ctx context.Context, tx pgx.Tx, tokenHash []byte) (*invite, payer, error) {
+	inv, err := s.liveInvite(ctx, tx, tokenHash)
+	if err != nil {
+		return nil, payer{}, err
+	}
+	if inv == nil {
+		return nil, payer{}, errGone()
+	}
+	by := payer{}
+	err = tx.QueryRow(ctx, "SELECT account_id FROM access_keys WHERE key_hash = $1", inv.creator).Scan(&by.account)
+	return inv, by, err
+}
+
+// receiveInviteBlob reads a join request or approval, once there is memory and room for it. The caller has
+// checked that the invite can take it, so strangers can't make the server hold anything. Defer done.
+func (s *Server) receiveInviteBlob(w http.ResponseWriter, r *http.Request, by payer) (body []byte, room *reservation, done func(), err error) {
+	size, err := claimedSize(r, MaxInviteBlobBytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	release, err := s.hold(w, r, by, size)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	room, err = s.reserveStorage(r.Context(), by, size)
+	if err != nil {
+		release()
+		return nil, nil, nil, err
+	}
+	done = func() { room.close(); release() }
+	if body, err = readBody(w, r, MaxInviteBlobBytes); err != nil {
+		done()
+		return nil, nil, nil, err
+	}
+	return body, room, done, nil
+}
+
 // createInvite opens an invite for 72 hours (R11.2b). Only the creating phone can see and answer its request.
 func (s *Server) createInvite(w http.ResponseWriter, r *http.Request) error {
 	key, err := s.authenticate(r)
@@ -137,7 +180,8 @@ func (s *Server) createInvite(w http.ResponseWriter, r *http.Request) error {
 	expires := s.now().Add(InviteTTL)
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
-		if _, err := s.requireAccount(ctx, tx, key); err != nil {
+		c, err := s.requireAccount(ctx, tx, key)
+		if err != nil {
 			return err
 		}
 		n, err := exec(ctx, tx, `
@@ -146,7 +190,11 @@ func (s *Server) createInvite(w http.ResponseWriter, r *http.Request) error {
 		if err == nil && n == 0 {
 			return errConflict("invite already exists")
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return atMost(ctx, tx, MaxInvites, "this account has too many open invites; cancel one first", `
+			SELECT count(*) FROM invites i JOIN access_keys k ON k.key_hash = i.creator_key_hash WHERE k.account_id = $1`, c.account)
 	})
 	if err != nil {
 		return err
@@ -162,16 +210,22 @@ func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxInviteBlobBytes)); err != nil {
+	var by payer
+	if err := s.inTx(r.Context(), func(tx pgx.Tx) error {
+		_, by, err = s.invitePayer(r.Context(), tx, tokenHash)
+		return err
+	}); err != nil {
 		return err
 	}
-	body, err := readBody(w, r, MaxInviteBlobBytes)
+	body, room, done, err := s.receiveInviteBlob(w, r, by)
 	if err != nil {
 		return err
 	}
+	defer done()
 	if len(body) == 0 {
 		return errBadRequest("empty join request")
 	}
+	stored := int64(0) // nothing, if it is a retry
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		inv, err := s.liveInvite(r.Context(), tx, tokenHash)
 		if err != nil {
@@ -181,6 +235,7 @@ func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
 		case inv == nil:
 			return errGone()
 		case inv.state == "open":
+			stored = int64(len(body))
 			_, err = exec(r.Context(), tx, "UPDATE invites SET state = 'requested', join_request = $1 WHERE token_hash = $2", body, tokenHash)
 			return err
 		case inv.state == "requested" && bytes.Equal(inv.joinRequest, body):
@@ -192,6 +247,7 @@ func (s *Server) requestInvite(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	room.stored(stored)
 	writeJSON(w, http.StatusAccepted, pendingBody{"requested"})
 	return nil
 }
@@ -204,8 +260,28 @@ func (s *Server) inviteResponse(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var approval []byte
+	// Most calls only learn that there is no answer yet.
+	var by payer
 	var state string
+	if err := s.inTx(r.Context(), func(tx pgx.Tx) error {
+		inv, p, err := s.invitePayer(r.Context(), tx, tokenHash)
+		if err == nil {
+			by, state = p, inv.state
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	if state != "approved" {
+		writeJSON(w, http.StatusAccepted, pendingBody{state})
+		return nil
+	}
+	release, err := s.hold(w, r, by, inviteBlob)
+	if err != nil {
+		return err
+	}
+	defer release()
+	var approval []byte
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		inv, err := s.liveInvite(r.Context(), tx, tokenHash)
 		if err != nil {
@@ -214,11 +290,7 @@ func (s *Server) inviteResponse(w http.ResponseWriter, r *http.Request) error {
 		if inv == nil {
 			return errGone()
 		}
-		state = inv.state
-		if state != "approved" {
-			return nil
-		}
-		approval = inv.approval
+		approval = inv.approval // an approved invite stays approved until it is gone
 		if inv.deliveredAt != nil {
 			return nil
 		}
@@ -227,10 +299,6 @@ func (s *Server) inviteResponse(w http.ResponseWriter, r *http.Request) error {
 	})
 	if err != nil {
 		return err
-	}
-	if approval == nil {
-		writeJSON(w, http.StatusAccepted, pendingBody{state})
-		return nil
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, _ = w.Write(approval)
@@ -272,6 +340,15 @@ func (s *Server) inviteStatus(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	by, err := s.accountPayer(r, key)
+	if err != nil {
+		return err
+	}
+	release, err := s.hold(w, r, by, inviteBlob)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var inv *invite
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		inv, err = s.inviterInvite(r.Context(), tx, tokenHash, key)
@@ -297,16 +374,25 @@ func (s *Server) approveInvite(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.reserveStorage(r.Context(), claimedSize(r, MaxInviteBlobBytes)); err != nil {
+	var by payer
+	if err := s.inTx(r.Context(), func(tx pgx.Tx) error {
+		if _, err := s.inviterInvite(r.Context(), tx, tokenHash, key); err != nil {
+			return err
+		}
+		_, by, err = s.invitePayer(r.Context(), tx, tokenHash)
+		return err
+	}); err != nil {
 		return err
 	}
-	body, err := readBody(w, r, MaxInviteBlobBytes)
+	body, room, done, err := s.receiveInviteBlob(w, r, by)
 	if err != nil {
 		return err
 	}
+	defer done()
 	if len(body) == 0 {
 		return errBadRequest("empty approval")
 	}
+	stored := int64(0) // nothing, if it is a retry
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		inv, err := s.inviterInvite(r.Context(), tx, tokenHash, key)
 		if err != nil {
@@ -314,6 +400,7 @@ func (s *Server) approveInvite(w http.ResponseWriter, r *http.Request) error {
 		}
 		switch {
 		case inv.state == "requested":
+			stored = int64(len(body))
 			_, err = exec(r.Context(), tx, "UPDATE invites SET state = 'approved', approval = $1 WHERE token_hash = $2", body, tokenHash)
 			return err
 		case inv.state == "approved" && bytes.Equal(inv.approval, body):
@@ -327,6 +414,7 @@ func (s *Server) approveInvite(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	room.stored(stored)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

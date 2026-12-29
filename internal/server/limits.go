@@ -9,7 +9,7 @@ import "time"
 // The numbers the SRS fixes (R11.8d, R11.9, R12), in one place.
 const (
 	APIVersion = 2
-	Version    = "0.2.47"
+	Version    = "0.2.49"
 
 	MaxCloudBytes       = 32 << 20 // R11.8d: refuse a team cloud copy over 32 MiB
 	MaxMessageBytes     = 4 << 20  // R11.8d: one sync message
@@ -38,8 +38,21 @@ const (
 	DefaultPowBits       = 22                  // about 4 million hashes, a few seconds on a phone
 	AccountsPerIPHour    = 5                   // new accounts from one IP address
 	SignInsPerIPMinute   = 20                  // sign-in attempts from one IP address
-	FailedSignInsPerHour = 10                  // failed sign-ins for one username
+	FailedSignInsPerHour = 10                  // failed sign-ins for one username from one IP address (checkSignIn)
+	failedSignInsTotal   = 10                  // times that, with the password, from all addresses together
 	PortalIdle           = 30 * time.Minute    // R12.8e
 	PortalMaxAge         = 12 * time.Hour      // R12.8e
 	maxOpenChallenges    = 100_000             // challenges held in memory at once
+
+	// So nobody can use up the server's disk (storage.go) or memory (memory.go).
+	DefaultAccountMB    = 256     // data in the mailboxes and invites an account made: a 32 MiB team cloud, its backups and more
+	DefaultBodyMemoryMB = 24      // memory for large bodies arriving or being sent, for the defaults of 128 MB in all
+	MaxInboxBytes       = 1 << 20 // messages waiting in a personal inbox, which gets only new group secrets
+	InboxesPerIPHour    = 30      // new inboxes from one IP address for viewers, who have no account
+	MaxMailboxes        = 300     // made by one account and not deleted: its groups, and one for each vendor
+	MaxInvites          = 200     // open, made by one account
+	MaxGrants           = 500     // on one mailbox
+	MaxInboxGrants      = 10      // on a personal inbox: its send key, and the next epoch's
+	MaxReadersPerDevice = 5       // on one mailbox, where a device needs one
+	rowOverhead         = 256     // what a message or invite counts on top of its data
 )

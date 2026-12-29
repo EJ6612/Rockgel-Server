@@ -11,7 +11,7 @@ requirement (R1–R16) and stretch requirement (S1–S11), broken down to its nu
 | ➖ | Belongs to another repository (the Android and iOS apps), left out of the counts |
 
 **Source:** SRS "Project Rockgel requirements", revised 21 (19 December 2026). Status as of
-version 0.2.47.
+version 0.2.49.
 
 **Kept up to date with every pull request.** A pull request that builds, changes or removes anything a
 requirement covers changes its rows below in the same pull request. Then run
@@ -155,7 +155,7 @@ and [Project-iRockgel](https://github.com/EJ6612/Project-iRockgel/blob/main/REQU
 | R11.8a | HTTPS API for accounts, team cloud, mailboxes and invites | ✅ Done | [docs/cloud-api.md](docs/cloud-api.md) |
 | R11.8b | Every request checked against a hashed per-device access key | ✅ Done | |
 | R11.8c | The database holds only hashes, encrypted data and the account records listed | ✅ Done | |
-| R11.8d | Size and rate limits; HTTPS only | ✅ Done | `internal/server/limits.go` |
+| R11.8d | Size and rate limits; HTTPS only | ✅ Done | `internal/server/limits.go`; storage per account and for viewers' inboxes (`storage.go`), and memory for large bodies (`memory.go`) |
 | R11.8e | No third-party services | ✅ Done | |
 | R11.8f | Invite page that loads nothing from elsewhere and never sees the secret | ✅ Done | |
 | R11.9a | Team cloud backups only on changed days, 3 kept | ✅ Done | |
@@ -191,7 +191,7 @@ and [Project-iRockgel](https://github.com/EJ6612/Project-iRockgel/blob/main/REQU
 | R12.7b | Deletion removes everything the account has | ✅ Done | |
 | R12.7e | A partner can delete the team's data | ✅ Done | |
 | R12.8a | Web portal; the password is processed in the browser | ✅ Done | `/account` |
-| R12.8b | Shows account and team status, never planning data | ✅ Done | |
+| R12.8b | Shows account and team status, never planning data | ✅ Done | Vendors are shown only to their own team's partners and coordinator |
 | R12.8c | Deletes a team's data or the account | ✅ Done | |
 | R12.8d | Links to the privacy policy, terms and the app stores on every page | ✅ Done | |
 | R12.8e | Can't create accounts; loads nothing from elsewhere; 30-minute and 12-hour session | ✅ Done | Browser checks in `e2e/` |
