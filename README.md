@@ -281,6 +281,7 @@ error tracking, CDN or push service (T-R11b step 18). List the full set with `go
 | `internal/server/cleanup.go` | Deleting data past its limits (R11.9) |
 | `internal/server/migrations/` | Database schema |
 | `internal/server/api_test.go`, `portal_test.go` | Tests, including each row of SRS Table 4.7 |
+| `internal/server/security_*_test.go` | Security tests: access to every route, credentials, hostile input, privacy, the portal, races, and the deployment files |
 | `docs/` | The API and protocol, and the privacy policy and terms of use the server serves |
 | `deploy/Caddyfile` | HTTPS, refusing plain HTTP, no access logs |
 | `e2e/` | Browser checks of the web portal (below) |
@@ -296,6 +297,13 @@ eval "$(scripts/test-db.sh)"
 
 ```bash
 go test ./...
+```
+
+`security_access_test.go` lists every route with who may use it, and fails if a new one isn't added there. The
+decoders and the policy pages also have fuzz tests, which can look for new inputs for as long as you like:
+
+```bash
+go test -run XXX -fuzz FuzzPolicyPage -fuzztime 1m -fuzzminimizetime 1x ./internal/server
 ```
 
 ### Browser checks of the web portal
