@@ -187,7 +187,45 @@ func (s *Server) authorize(ctx context.Context, tx pgx.Tx, r *http.Request, mail
 	return &access{c, role, kind, mailboxPayer(kind, mailbox, creator, s.limitAddress(r))}, err
 }
 
-// requireAnOwner refuses a change that would leave the mailbox with nobody able to manage it.
+// lockMailboxes makes changes to the same mailboxes take turns until the transaction ends. The fixed order keeps two
+// transactions from waiting for each other.
+func lockMailboxes(ctx context.Context, tx pgx.Tx, mailboxes [][]byte) error {
+	_, err := exec(ctx, tx, "SELECT 1 FROM mailboxes WHERE id = ANY($1) ORDER BY id FOR UPDATE", mailboxes)
+	return err
+}
+
+// changeAccess is authorize for an owner changing to's access to mailbox. Such changes take turns, and each is checked
+// once the one before is done. Otherwise two owners removing each other at the same moment would each still count the
+// other, and leave nobody able to manage the mailbox. The accounts are locked before the mailbox, as in deleteAccount.
+func (s *Server) changeAccess(ctx context.Context, tx pgx.Tx, r *http.Request, mailbox, key []byte, to grantee) (*access, error) {
+	if _, err := s.loadCaller(ctx, tx, key); err != nil {
+		return nil, err
+	}
+	if to.account != nil {
+		if _, err := exec(ctx, tx, "SELECT 1 FROM accounts WHERE id = $1 FOR KEY SHARE", to.account); err != nil {
+			return nil, err
+		}
+	}
+	if err := lockMailboxes(ctx, tx, [][]byte{mailbox}); err != nil {
+		return nil, err
+	}
+	return s.authorize(ctx, tx, r, mailbox, key, ownerOnly)
+}
+
+// authorizeAndHold is authorize for a request that stores something in mailbox. Until its transaction ends the mailbox
+// can't be deleted and nobody's access to it can change, so nothing is stored for someone who was just removed.
+func (s *Server) authorizeAndHold(ctx context.Context, tx pgx.Tx, r *http.Request, mailbox, key []byte, allowed []string) (*access, error) {
+	if _, err := s.loadCaller(ctx, tx, key); err != nil {
+		return nil, err
+	}
+	if _, err := exec(ctx, tx, "SELECT 1 FROM mailboxes WHERE id = $1 FOR KEY SHARE", mailbox); err != nil {
+		return nil, err
+	}
+	return s.authorize(ctx, tx, r, mailbox, key, allowed)
+}
+
+// requireAnOwner refuses a change that would leave the mailbox with nobody able to manage it. The change must have
+// begun with changeAccess.
 func requireAnOwner(ctx context.Context, tx pgx.Tx, mailbox []byte) error {
 	var owners int
 	if err := tx.QueryRow(ctx, "SELECT count(*) FROM mailbox_grants WHERE mailbox_id = $1 AND role = 'owner'", mailbox).Scan(&owners); err != nil {
@@ -252,6 +290,8 @@ func (s *Server) createMailbox(w http.ResponseWriter, r *http.Request) error {
 	created := false
 	undo := func() {}
 	err = s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
+		undo() // a run before this one may have counted
+		created, undo = false, func() {}
 		var c *caller
 		var err error
 		if req.Kind == mailboxInbox {
@@ -385,7 +425,7 @@ func (s *Server) grant(w http.ResponseWriter, r *http.Request) error {
 		return errBadRequest("role must be owner, writer, reader or sender")
 	}
 	return noContent(w, s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		acc, err := s.authorize(ctx, tx, r, mailbox, key, ownerOnly)
+		acc, err := s.changeAccess(ctx, tx, r, mailbox, key, to)
 		if err != nil {
 			return err
 		}
@@ -436,7 +476,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if _, err := s.authorize(ctx, tx, r, mailbox, key, ownerOnly); err != nil {
+		if _, err := s.changeAccess(ctx, tx, r, mailbox, key, to); err != nil {
 			return err
 		}
 		// The member's readers go with the grant: its devices can no longer fetch, so nothing should wait
@@ -556,7 +596,7 @@ func (s *Server) addReader(w http.ResponseWriter, r *http.Request) error {
 	}
 	var acked int64
 	err = s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		acc, err := s.authorize(ctx, tx, r, mailbox, key, canRead)
+		acc, err := s.authorizeAndHold(ctx, tx, r, mailbox, key, canRead)
 		if err != nil {
 			return err
 		}
@@ -685,7 +725,7 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	}
 	var seq int64
 	err = s.mailboxTx(r, key, mailbox, func(ctx context.Context, tx pgx.Tx, key, mailbox []byte) error {
-		if _, err := s.authorize(ctx, tx, r, mailbox, key, canSend); err != nil {
+		if _, err := s.authorizeAndHold(ctx, tx, r, mailbox, key, canSend); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(ctx, "UPDATE mailboxes SET next_seq = next_seq + 1 WHERE id = $1 RETURNING next_seq - 1",

@@ -24,7 +24,9 @@ func sum256(b []byte) []byte {
 // encode is unpadded base64url, the form every id, key and message body takes in the API.
 func encode(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-// decode parses unpadded base64url of exactly n bytes. Anything else, including padding, is refused.
+// decode parses unpadded base64url of exactly n bytes. Anything else, including padding, is refused. So is a last
+// character with bits set that the bytes don't use: each value has one spelling, as the rate limits count a key or
+// token by its text.
 func decode(text string, n int) ([]byte, bool) {
 	if text == "" || len(text) > 64 {
 		return nil, false
@@ -34,7 +36,7 @@ func decode(text string, n int) ([]byte, bool) {
 			return nil, false
 		}
 	}
-	b, err := base64.RawURLEncoding.DecodeString(text)
+	b, err := decodeAny(text)
 	if err != nil || len(b) != n {
 		return nil, false
 	}

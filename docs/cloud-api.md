@@ -25,7 +25,8 @@ any account backups it held.
 ## Conventions
 
 - **HTTPS only.** Plain HTTP connections are closed without a response.
-- **Binary values** (keys, ids, tokens, message bodies inside JSON) are **base64url without padding**.
+- **Binary values** (keys, ids, tokens, message bodies inside JSON) are **base64url without padding**, with the
+  unused bits of the last character zero, as every encoder writes them. Any other spelling is refused.
 - **Errors** have a JSON body `{"error": "<short message>"}`. The message never repeats request data.
 - **Times** are ISO 8601 in UTC, e.g. `2027-04-17T14:03:00Z`.
 - **Usernames** are 3 to 30 characters from `A–Z`, `a–z`, `0–9` and `_`. They are not case-sensitive:

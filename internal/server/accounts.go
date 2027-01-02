@@ -623,7 +623,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) error {
 	}
 	defer release()
 	var body any
-	status := http.StatusCreated
+	var status int
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
 		a, recovery, err := s.checkSignIn(ctx, tx, r, req.Username, req.LoginKey, req.RecoveryLoginKey)
@@ -635,7 +635,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) error {
 			body, err = s.newApproval(ctx, tx, a, "device", ip, &dev)
 			return err
 		}
-		body = signedInBody(a, recovery)
+		status, body = http.StatusCreated, signedInBody(a, recovery)
 		return s.addDevice(ctx, tx, a.id, dev, ip)
 	})
 	if err != nil {
@@ -1047,10 +1047,17 @@ func (s *Server) deleteAccountCall(w http.ResponseWriter, r *http.Request) error
 
 // deleteAccount deletes, at once and with no way back, the account with its keyring, devices, sign-in
 // history, approvals, portal sessions, invites and grants; then every mailbox it leaves with no
-// owner, such as its inbox, with their messages (and a group mailbox's team cloud and backups); then plain keys left with no mailbox (R12.7b).
+// owner, such as its inbox, with their messages (and a group mailbox's team cloud and backups); then plain keys left
+// with no mailbox (R12.7b). The account is locked first, so it can't get another mailbox meanwhile, then its
+// mailboxes: when two owners delete their accounts at the same moment, the second sees that the first has gone.
 func (s *Server) deleteAccount(ctx context.Context, tx pgx.Tx, id []byte) error {
+	if _, err := exec(ctx, tx, "SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE", id); err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, `
 		SELECT mailbox_id FROM mailbox_grants WHERE account_id = $1
+		UNION
+		SELECT id FROM mailboxes WHERE created_by = $1 -- it may no longer own them, but deleting it changes them
 		UNION
 		SELECT r.mailbox_id FROM mailbox_readers r JOIN access_keys k ON k.key_hash = r.device_key_hash WHERE k.account_id = $1`, id)
 	if err != nil {
@@ -1058,6 +1065,9 @@ func (s *Server) deleteAccount(ctx context.Context, tx pgx.Tx, id []byte) error 
 	}
 	touched, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
 	if err != nil {
+		return err
+	}
+	if err := lockMailboxes(ctx, tx, touched); err != nil {
 		return err
 	}
 	if _, err := exec(ctx, tx, "DELETE FROM accounts WHERE id = $1", id); err != nil {

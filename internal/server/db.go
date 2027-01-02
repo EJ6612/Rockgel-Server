@@ -5,9 +5,11 @@ package server
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -91,8 +93,32 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // inTx runs fn in one transaction. Returning an error, including an *apiError, rolls it back.
+//
+// If another request ended something fn relies on while it ran, such as the caller's key or the mailbox, or the two
+// were waiting for each other, fn runs again from the start. Its own checks then answer as they would a moment later:
+// 401 for a device that was signed out, 404 for a mailbox that was deleted. So fn must be able to run twice. One that
+// reads the request's body or writes the answer's can't: that takes inTxOnce.
 func (s *Server) inTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
+	for run := 1; ; run++ {
+		err := s.inTxOnce(ctx, fn)
+		if run == maxRuns || !overtaken(err) {
+			return err
+		}
+	}
+}
+
+// inTxOnce is inTx for an fn that can't run again.
+func (s *Server) inTxOnce(ctx context.Context, fn func(tx pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, s.pool, fn)
+}
+
+const maxRuns = 3 // a second is nearly always enough: it starts after the other request's change
+
+// overtaken says whether err means that another request's change got in first: a row that fn's new row refers to has
+// gone (foreign_key_violation), or PostgreSQL ended one of two transactions waiting for each other (deadlock_detected).
+func overtaken(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && (pg.Code == "23503" || pg.Code == "40P01")
 }
 
 // exec runs a statement and returns how many rows it changed.

@@ -232,7 +232,7 @@ func (s *Server) sendCloudData(w http.ResponseWriter, r *http.Request, allowed [
 		return err
 	}
 	defer release()
-	return s.inTx(r.Context(), func(tx pgx.Tx) error {
+	return s.inTxOnce(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
 		if err := recheckCloud(ctx, tx, mailbox, key, allowed, false); err != nil {
 			return err
@@ -365,7 +365,7 @@ func (s *Server) saveCloud(w http.ResponseWriter, r *http.Request, restore bool)
 	}
 	defer room.close()
 	saved := cloudSaved{}
-	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+	err = s.inTxOnce(r.Context(), func(tx pgx.Tx) error {
 		ctx := r.Context()
 		oid, size, err := receiveLargeObject(ctx, tx, r.Body, MaxCloudBytes)
 		if err != nil {

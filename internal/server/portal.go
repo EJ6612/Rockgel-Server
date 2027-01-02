@@ -211,6 +211,7 @@ func (s *Server) portalSignIn(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		pending = nil
 		if a.requireApproval && !recovery {
 			p, err := s.newApproval(ctx, tx, a, "portal", ip, nil)
 			pending = &p
